@@ -5,8 +5,7 @@ mod release_notes;
 use std::sync::LazyLock;
 
 use egui::{
-    Align, Align2, Button, Color32, FontId, Layout, RichText, ScrollArea, Sense, Stroke, Ui,
-    vec2,
+    Align, Align2, Button, Color32, FontId, Layout, RichText, ScrollArea, Sense, Stroke, Ui, vec2,
 };
 use lumen_core::i18n::tr;
 use regex::Regex;
@@ -96,7 +95,8 @@ impl UpdateState {
             crate::shell::widgets::indeterminate_progress(ui, track, theme.accent);
             return;
         }
-        ui.painter().rect_filled(track, 0.0, theme.text.gamma_multiply(0.2));
+        ui.painter()
+            .rect_filled(track, 0.0, theme.text.gamma_multiply(0.2));
         let fill = egui::Rect::from_min_size(
             track.min,
             vec2(track.width() * self.percent as f32 / 100.0, track.height()),
@@ -268,7 +268,8 @@ impl UpdatesPage {
                 }
                 self.initialized = true;
             } else {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
             }
         }
         ScrollArea::vertical()
@@ -280,8 +281,17 @@ impl UpdatesPage {
                     RichText::new(tr("Обновления", &[])).font(semibold(theme.font_title as f32)),
                 );
                 self.render_app(ui, theme, bridge);
+                self.render_core_component(
+                    ui,
+                    theme,
+                    bridge,
+                    &self.components[0],
+                    &self.components[1],
+                );
                 for (component, update) in COMPONENTS.iter().zip(&self.components) {
-                    render_component(ui, theme, bridge, component, update);
+                    if component.key != "xray" && component.key != "singbox" {
+                        render_component(ui, theme, bridge, component, update);
+                    }
                 }
             });
     }
@@ -328,6 +338,84 @@ impl UpdatesPage {
                     && action_button(ui, theme, "\u{e896}", app.install_label(), false, !busy)
                 {
                     bridge.install_app_update();
+                }
+            });
+        });
+    }
+
+    fn render_core_component(
+        &self,
+        ui: &mut Ui,
+        theme: &Theme,
+        bridge: &mut AppBridge,
+        xray_update: &ComponentUpdate,
+        singbox_update: &ComponentUpdate,
+    ) {
+        let xray_state = &xray_update.state;
+        let xray_busy = xray_state.phase.busy();
+        card(ui, theme, &tr("Ядра", &[]), |ui| {
+            if let Some(channel) = version_and_channel(
+                ui,
+                theme,
+                ("Xray:", &xray_update.version),
+                (&bridge.xray_release_channel(), "beta"),
+                xray_busy,
+            ) {
+                bridge.set_xray_release_channel(channel);
+            }
+            version(ui, theme, "sing-box:", &singbox_update.version);
+            ui.label(
+                RichText::new(tr("Обновляется вместе с Lumen", &[]))
+                    .size(theme.font_small as f32)
+                    .color(theme.text_faint),
+            );
+
+            let message = match xray_state.phase {
+                Phase::Idle => tr(
+                    "Проверьте наличие новой версии ядра Xray-core от разработчиков.",
+                    &[],
+                ),
+                Phase::Checking => tr("Проверка обновлений Xray...", &[]),
+                Phase::Transferring => {
+                    let message = tr("Обновление Xray...", &[]);
+                    if xray_state.percent > 0 {
+                        format!("{message} {}%", xray_state.percent)
+                    } else {
+                        message
+                    }
+                }
+                _ => tr(&xray_state.message, &[]),
+            };
+            status(
+                ui,
+                theme,
+                xray_state.phase,
+                message,
+                matches!(xray_state.phase, Phase::Updated | Phase::Error),
+            );
+            xray_state.progress(ui, theme, true);
+            action_row(ui, |ui| {
+                if action_button(
+                    ui,
+                    theme,
+                    "\u{e72c}",
+                    tr("Проверить обновления Xray", &[]),
+                    true,
+                    !xray_busy,
+                ) {
+                    bridge.check_xray_update();
+                }
+                if xray_state.phase.install_visible()
+                    && action_button(
+                        ui,
+                        theme,
+                        "\u{e896}",
+                        tr("Обновить Xray core", &[]),
+                        false,
+                        !xray_busy,
+                    )
+                {
+                    bridge.update_xray_core();
                 }
             });
         });
@@ -421,13 +509,12 @@ fn render_component(
 }
 
 fn card(ui: &mut Ui, theme: &Theme, title: &str, content: impl FnOnce(&mut Ui)) {
-    crate::shell::widgets::card_frame(theme, 18.0)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 10.0;
-            ui.label(RichText::new(title).font(semibold(theme.font_strong as f32)));
-            content(ui);
-        });
+    crate::shell::widgets::card_frame(theme, 18.0).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.label(RichText::new(title).font(semibold(theme.font_strong as f32)));
+        content(ui);
+    });
 }
 
 fn version(ui: &mut Ui, theme: &Theme, label: &str, version: &str) {
