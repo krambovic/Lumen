@@ -193,7 +193,7 @@ const COMPONENTS: [Component; 4] = [
         key: "xray",
         version_key: "xrayVersion",
         title: "Ядро Xray",
-        idle: "Проверьте наличие новой версии ядра Xray-core от разработчиков.",
+        idle: "Проверьте обновления Xray-core. Sing-box обновляется вместе с Lumen.",
         check: "Проверить обновления Xray",
         install: "Обновить Xray core",
     },
@@ -364,15 +364,10 @@ impl UpdatesPage {
                 bridge.set_xray_release_channel(channel);
             }
             version(ui, theme, "sing-box:", &singbox_update.version);
-            ui.label(
-                RichText::new(tr("Обновляется вместе с Lumen", &[]))
-                    .size(theme.font_small as f32)
-                    .color(theme.text_faint),
-            );
 
             let message = match xray_state.phase {
                 Phase::Idle => tr(
-                    "Проверьте наличие новой версии ядра Xray-core от разработчиков.",
+                    "Проверьте обновления Xray-core. Sing-box обновляется вместе с Lumen.",
                     &[],
                 ),
                 Phase::Checking => tr("Проверка обновлений Xray...", &[]),
