@@ -112,6 +112,15 @@ pub(super) fn pick_release<'a>(releases: &'a [Value], channel: &str) -> Option<&
         .iter()
         .filter(|item| item.is_object() && !bool_field(item, "draft", false))
         .collect();
+    if channel == "beta" {
+        return candidates
+            .into_iter()
+            .filter_map(|release| Some((release, parse_version(tag(release))?)))
+            .max_by(|(_, (a, pre_a)), (_, (b, pre_b))| {
+                a.cmp(b).then_with(|| compare_prerelease(pre_a, pre_b))
+            })
+            .map(|(release, _)| release);
+    }
     candidates.sort_by_cached_key(|release| {
         std::cmp::Reverse(parse_version(tag(release)).unwrap_or_default())
     });
@@ -132,17 +141,7 @@ pub(super) fn pick_release<'a>(releases: &'a [Value], channel: &str) -> Option<&
         .to_lowercase();
         needles.iter().any(|needle| text.contains(needle))
     };
-    if channel == "beta" {
-        let first = previews.next()?;
-        if matches(&first, &["beta", "rc"]) {
-            return Some(first);
-        }
-        previews
-            .find(|release| matches(release, &["beta", "rc"]))
-            .or(Some(first))
-    } else {
-        previews.find(|release| matches(release, &["nightly", "dev"]))
-    }
+    previews.find(|release| matches(release, &["nightly", "dev"]))
 }
 
 fn find_asset<'a>(release: &'a Value, name: &str) -> Option<&'a Value> {

@@ -256,7 +256,10 @@ async fn update<F: Future<Output = Result<()>>>(
     result.latest_version = extract_version(&release.version);
     let latest = &result.latest_version;
     let current = &result.current_version;
-    if !current.is_empty() && compare_versions(latest, current) == Some(Ordering::Equal) {
+    let ordering = compare_versions(latest, current);
+    if ordering == Some(Ordering::Equal)
+        || (result.channel == "beta" && ordering == Some(Ordering::Less))
+    {
         result.status = XrayCoreUpdateStatus::UpToDate;
         result.message = format!("Xray core актуален ({current})");
         return Ok(());

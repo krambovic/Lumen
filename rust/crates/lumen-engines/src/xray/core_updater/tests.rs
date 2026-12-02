@@ -22,7 +22,7 @@ fn selects_stable_beta_and_nightly_and_compares_versions() {
     ]);
     for (channel, expected) in [
         ("stable", "v26.3.27"),
-        ("beta", "v26.7.11-rc.2"),
+        ("beta", "v26.8.0-dev"),
         ("nightly", "v26.8.0-dev"),
     ] {
         assert_eq!(
@@ -30,6 +30,20 @@ fn selects_stable_beta_and_nightly_and_compares_versions() {
             expected
         );
     }
+    let releases = json!([
+        {"tag_name":"v26.7.11-rc.2", "prerelease":true},
+        {"tag_name":"v26.7.11-rc.10", "prerelease":true},
+        {"tag_name":"v26.7.11"},
+    ]);
+    let candidates = releases.as_array().unwrap();
+    assert_eq!(
+        release::pick_release(candidates, "beta").unwrap()["tag_name"],
+        "v26.7.11"
+    );
+    assert_eq!(
+        release::pick_release(&candidates[..2], "beta").unwrap()["tag_name"],
+        "v26.7.11-rc.10"
+    );
     assert!(release::is_newer("26.7.11-rc.10", "26.7.11-rc.2"));
     assert!(release::is_newer("26.7.11", "26.7.11-rc.10"));
     assert!(!release::is_newer("26.3.27", "26.7.11"));

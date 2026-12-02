@@ -361,6 +361,7 @@ fn render_component(
             }
         } else if component.key == "singbox" {
             version(ui, theme, "Версия:", &update.version);
+            return;
         }
         let message = match state.phase {
             Phase::Idle => tr(component.idle, &[]),
@@ -644,8 +645,8 @@ fn text<'a>(payload: &'a Value, key: &str) -> &'a str {
 fn component_version(kind: &str, value: &str) -> String {
     static LUMEN_SUFFIX: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)-lumen(?:\.[0-9a-z.-]+)?$").unwrap());
-    if kind == "singbox" {
-        LUMEN_SUFFIX.replace(value, "").into_owned()
+    if kind == "singbox" && !value.is_empty() {
+        format!("{} (Lumen)", LUMEN_SUFFIX.replace(value, ""))
     } else {
         value.into()
     }
@@ -686,7 +687,8 @@ mod tests {
             json!({"kind": "geodata", "phase": "checking"}),
         ));
         assert!(!page.initialized);
-        assert_eq!(page.components[1].version, "1.13.0");
+        assert_eq!(page.components[1].version, "1.13.0 (Lumen)");
+        assert_eq!(component_version("singbox", ""), "");
         assert_eq!(page.components[1].state.percent, 100);
         assert!(page.components[2].state.phase.busy());
         assert!(!page.components[0].state.phase.busy());
