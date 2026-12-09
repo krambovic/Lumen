@@ -3,8 +3,10 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$OutputPath,
     # Latest extended release. 1.14 moved WireGuard outbounds to endpoints;
-    # Lumen's runtime planner performs that migration before launch.
-    [string]$Ref = "v1.14.3-extended-2.7.3",
+    # Lumen's runtime planner performs that migration before launch. 2.7.4
+    # stops stripping the X25519MLKEM768 key share from the REALITY ClientHello
+    # and understands the support_x25519mlkem768 option the config builder sets.
+    [string]$Ref = "v1.14.6-extended-2.7.4",
     [string]$Repository = "https://github.com/shtorm-7/sing-box-extended.git",
     [string]$LumenRevision = "1",
     [string]$WorkDirectory = ""

@@ -1634,6 +1634,36 @@ def test_vless_vision_is_kept_for_raw_reality_outbound() -> None:
     assert outbound["tls"]["reality"]["enabled"] is True
 
 
+def test_reality_requests_the_hybrid_key_share() -> None:
+    nodes, errors = parse_links_text(
+        "vless://00000000-0000-0000-0000-000000000000@92.5.108.21:8443"
+        "?type=tcp&security=reality&flow=xtls-rprx-vision&sni=sberbank.ru"
+        "&fp=edge&pbk=DHcZqR4WzZnG_3wOd8ApTiYEBYsfgm-cSnCHDEOCQz8&sid=#mlkem"
+    )
+
+    assert errors == []
+    tls = build_singbox_outbound(nodes[0], tag="proxy")["tls"]
+
+    # Xray-core 26.9.8+ REALITY servers drop clients without this share.
+    assert tls["reality"]["support_x25519mlkem768"] is True
+    # The node owner picked the fingerprint; the client keeps it.
+    assert tls["utls"]["fingerprint"] == "edge"
+
+
+@pytest.mark.parametrize("fingerprint", ["chrome", "firefox", "ios", "safari"])
+def test_reality_keeps_the_configured_fingerprint(fingerprint: str) -> None:
+    nodes, errors = parse_links_text(
+        "vless://00000000-0000-0000-0000-000000000000@example.com:443"
+        f"?type=tcp&security=reality&sni=example.com&fp={fingerprint}"
+        "&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef#fp"
+    )
+
+    assert errors == []
+    tls = build_singbox_outbound(nodes[0], tag="proxy")["tls"]
+
+    assert tls["utls"]["fingerprint"] == fingerprint
+
+
 def test_vless_encryption_is_preserved_for_singbox_outbound() -> None:
     encryption = "mlkem768x25519plus.native.0rtt.test_key-with.dots"
     nodes, errors = parse_links_text(

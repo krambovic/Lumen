@@ -886,6 +886,45 @@ class ConfigBuilderTest {
     }
 
     @Test
+    fun realityRequestsTheHybridKeyShareAndKeepsTheConfiguredFingerprint() {
+        fun tlsFor(fingerprint: String): JSONObject {
+            val node = ParsedNode(
+                name = "REALITY $fingerprint",
+                scheme = "vless",
+                server = "1.2.3.4",
+                port = 443,
+                link = "vless://uuid@1.2.3.4:443?security=reality&pbk=testpubkey"
+                    + "&sid=1234&fp=$fingerprint",
+                outbound = mapOf(
+                    "uuid" to "00000000-0000-0000-0000-000000000007",
+                    "streamSettings" to mapOf(
+                        "security" to "reality",
+                        "realitySettings" to mapOf(
+                            "publicKey" to "testpubkey",
+                            "shortId" to "1234",
+                            "serverName" to "example.com",
+                            "fingerprint" to fingerprint
+                        ),
+                        "network" to "tcp"
+                    )
+                )
+            )
+            return JSONObject(SingboxConfigBuilder.buildConfig(node))
+                .getJSONArray("outbounds").getJSONObject(0).getJSONObject("tls")
+        }
+
+        // Xray-core 26.9.8+ drops REALITY clients without the hybrid share.
+        assertTrue(
+            tlsFor("edge").getJSONObject("reality").getBoolean("support_x25519mlkem768")
+        )
+        // The node owner chose the fingerprint; the client keeps it.
+        assertEquals("edge", tlsFor("edge").getJSONObject("utls").getString("fingerprint"))
+        assertEquals("ios", tlsFor("ios").getJSONObject("utls").getString("fingerprint"))
+        assertEquals("firefox", tlsFor("firefox").getJSONObject("utls").getString("fingerprint"))
+        assertEquals("safari", tlsFor("safari").getJSONObject("utls").getString("fingerprint"))
+    }
+
+    @Test
     fun nativeRealityOutboundWithoutUtlsIsRepaired() {
         val node = ParsedNode(
             name = "Imported REALITY",
@@ -916,6 +955,44 @@ class ConfigBuilderTest {
         val tls = JSONObject(SingboxConfigBuilder.buildConfig(node))
             .getJSONArray("outbounds").getJSONObject(0).getJSONObject("tls")
         assertEquals("chrome", tls.getJSONObject("utls").getString("fingerprint"))
+        assertTrue(tls.getJSONObject("reality").getBoolean("support_x25519mlkem768"))
+    }
+
+    @Test
+    fun nativeRealityOutboundKeepsItsFingerprint() {
+        // Profiles imported before the core bump already asked for `edge`; the
+        // builder keeps that choice and only adds the hybrid-key-share option.
+        val node = ParsedNode(
+            name = "Imported REALITY edge",
+            scheme = "vless",
+            server = "edge.example.com",
+            port = 443,
+            link = "",
+            outbound = mapOf(
+                "protocol" to "vless",
+                "singbox" to mapOf(
+                    "type" to "vless",
+                    "server" to "edge.example.com",
+                    "server_port" to 443,
+                    "uuid" to "00000000-0000-0000-0000-000000000008",
+                    "tls" to mapOf(
+                        "enabled" to true,
+                        "server_name" to "edge.example.com",
+                        "reality" to mapOf(
+                            "enabled" to true,
+                            "public_key" to "testpubkey",
+                            "short_id" to "1234"
+                        ),
+                        "utls" to mapOf("enabled" to true, "fingerprint" to "edge")
+                    )
+                )
+            )
+        )
+
+        val tls = JSONObject(SingboxConfigBuilder.buildConfig(node))
+            .getJSONArray("outbounds").getJSONObject(0).getJSONObject("tls")
+        assertEquals("edge", tls.getJSONObject("utls").getString("fingerprint"))
+        assertTrue(tls.getJSONObject("reality").getBoolean("support_x25519mlkem768"))
     }
 
     @Test

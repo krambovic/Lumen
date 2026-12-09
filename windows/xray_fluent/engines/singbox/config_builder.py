@@ -515,7 +515,18 @@ def _apply_tls(sb: dict[str, Any], stream: dict[str, Any], server: str = "") -> 
         tls["utls"] = {"enabled": True, "fingerprint": fingerprint}
         public_key = str(reality_settings.get("publicKey") or "")
         short_id = str(reality_settings.get("shortId") or "")
-        tls["reality"] = {"enabled": True, "public_key": public_key, "short_id": short_id}
+        # Xray-core 26.9.8 and newer REALITY servers, including the 26.11 that
+        # Remnawave nodes ship, reject a ClientHello without the
+        # X25519MLKEM768 key share and fall back to the REALITY target. The
+        # bundled sing-box-extended core strips that share unless the option
+        # is enabled, which surfaced as `reality verification failed` and
+        # `x509: certificate signed by unknown authority` in the client.
+        tls["reality"] = {
+            "enabled": True,
+            "public_key": public_key,
+            "short_id": short_id,
+            "support_x25519mlkem768": True,
+        }
         tls["insecure"] = False
     else:
         tls_settings = dict(stream.get("tlsSettings") or {})
@@ -851,6 +862,10 @@ def _strip_removed_transport_fields(value: Any) -> None:
             if isinstance(reality, dict):
                 _move_alias(reality, "publicKey", "public_key")
                 _move_alias(reality, "shortId", "short_id")
+                # Imported sing-box profiles keep the core's default of
+                # stripping the X25519MLKEM768 key share, which newer Xray
+                # REALITY servers refuse. Nothing breaks against older servers.
+                reality.setdefault("support_x25519mlkem768", True)
                 reality.pop("spiderX", None)
                 reality.pop("mldsa65Verify", None)
         for nested in value.values():

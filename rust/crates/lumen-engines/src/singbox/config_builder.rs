@@ -858,7 +858,14 @@ pub fn apply_tls(sb: &mut Value, stream: &Value, server: &str) -> Result<()> {
         let short_id = json_str_or(reality.get("shortId"), "");
         tls.insert(
             "reality".into(),
-            json!({"enabled": true, "public_key": public_key, "short_id": short_id}),
+            json!({
+                "enabled": true,
+                "public_key": public_key,
+                "short_id": short_id,
+                // The bundled core strips the X25519MLKEM768 key share unless
+                // this option is enabled, which breaks Xray-core 26.9.8+ nodes.
+                "support_x25519mlkem768": true,
+            }),
         );
         tls.insert("insecure".into(), json!(false));
     } else {
@@ -1629,6 +1636,12 @@ fn strip_removed_transport_object(value: &mut Value) -> Result<()> {
         if let Some(reality) = tls.get_mut("reality").and_then(Value::as_object_mut) {
             move_alias(reality, "publicKey", "public_key", None);
             move_alias(reality, "shortId", "short_id", None);
+            // Imported profiles keep the core default of stripping the
+            // X25519MLKEM768 key share, which newer Xray REALITY servers refuse.
+            // Older servers accept the extra share, so this is always safe.
+            reality
+                .entry("support_x25519mlkem768")
+                .or_insert_with(|| json!(true));
             reality.shift_remove("spiderX");
             reality.shift_remove("mldsa65Verify");
         }
@@ -2355,6 +2368,48 @@ mod tests {
         assert_eq!(outbound["tls"]["reality"]["short_id"], json!("abcd"));
         assert_eq!(outbound["tls"]["utls"]["fingerprint"], json!("chrome"));
         assert_eq!(outbound["tls"]["insecure"], json!(false));
+    }
+
+    #[test]
+    fn reality_requests_the_hybrid_key_share_and_keeps_the_fingerprint() {
+        let build = |fingerprint: &str| {
+            build_singbox_outbound(
+                &node_with(json!({
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "92.5.108.21", "port": 8443,
+                        "users": [{"id": "u-1", "encryption": "none"}]
+                    }]},
+                    "streamSettings": {
+                        "network": "tcp", "security": "reality",
+                        "realitySettings": {
+                            "serverName": "sberbank.ru", "publicKey": "pk",
+                            "shortId": "", "fingerprint": fingerprint
+                        }
+                    }
+                })),
+                "proxy",
+                false,
+                8,
+            )
+            .unwrap()
+        };
+
+        // Xray-core 26.9.8+ drops REALITY clients without the hybrid share.
+        assert_eq!(
+            build("edge")["tls"]["reality"]["support_x25519mlkem768"],
+            json!(true)
+        );
+        // The node owner chose the fingerprint; the client keeps it.
+        assert_eq!(build("edge")["tls"]["utls"]["fingerprint"], json!("edge"));
+        assert_eq!(
+            build("firefox")["tls"]["utls"]["fingerprint"],
+            json!("firefox")
+        );
+        assert_eq!(
+            build("safari")["tls"]["utls"]["fingerprint"],
+            json!("safari")
+        );
     }
 
     #[test]

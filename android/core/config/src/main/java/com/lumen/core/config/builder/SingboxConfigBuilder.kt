@@ -1689,9 +1689,18 @@ object SingboxConfigBuilder {
                     tls["server_name"] = it
                 }
             }
+            val reality = mapValue(tls["reality"])?.toMutableMap()
+            if (reality != null) {
+                // The bundled core strips the X25519MLKEM768 key share from the
+                // REALITY ClientHello unless this option is enabled, and
+                // Xray-core 26.9.8+ servers reject such a handshake. Older
+                // servers still accept the extra share, so this is always safe.
+                reality.putIfAbsent("support_x25519mlkem768", true)
+                tls["reality"] = reality
+            }
             // Natively imported reality outbounds often ship without uTLS; the
             // core refuses to initialize them ("uTLS is required by reality client").
-            if (mapValue(tls["reality"]) != null && tls["utls"] == null) {
+            if (reality != null && tls["utls"] == null) {
                 tls["utls"] = mapOf("enabled" to true, "fingerprint" to "chrome")
             }
             mapValue(tls["utls"])?.let { rawUtls ->
@@ -2827,7 +2836,11 @@ object SingboxConfigBuilder {
                     "short_id" to
                         (realitySettings["shortId"] ?: realitySettings["short_id"])
                             ?.toString()
-                            .orEmpty()
+                            .orEmpty(),
+                    // Xray-core 26.9.8+ REALITY servers reject a ClientHello
+                    // without the X25519MLKEM768 key share; the bundled core
+                    // strips it unless this option is enabled.
+                    "support_x25519mlkem768" to true
                 )
                 tls.putIfAbsent(
                     "utls",
@@ -2870,7 +2883,15 @@ object SingboxConfigBuilder {
                 val serverName = realitySettings["serverName"]?.toString() ?: server
                 tls["server_name"] = serverName
                 (realitySettings["password"] ?: realitySettings["publicKey"])?.let {
-                    tls["reality"] = mapOf("enabled" to true, "public_key" to it.toString(), "short_id" to (realitySettings["shortId"]?.toString() ?: ""))
+                    tls["reality"] = mapOf(
+                        "enabled" to true,
+                        "public_key" to it.toString(),
+                        "short_id" to (realitySettings["shortId"]?.toString() ?: ""),
+                        // Xray-core 26.9.8+ REALITY servers need the
+                        // X25519MLKEM768 key share; the bundled core drops it
+                        // unless this option is enabled.
+                        "support_x25519mlkem768" to true
+                    )
                 }
                 // fp= is optional in vless share links, but the core aborts with
                 // `uTLS is required by reality client` without a uTLS block.

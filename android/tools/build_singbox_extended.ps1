@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
-    [string]$Ref = "v1.14.3-extended-2.7.3",
+    # 2.7.4 keeps the fingerprint's X25519MLKEM768 key share in the REALITY
+    # ClientHello; older tags strip it and fail against Xray-core 26.9.8+.
+    [string]$Ref = "v1.14.6-extended-2.7.4",
     [string]$Repository = "https://github.com/shtorm-7/sing-box-extended.git",
     [string]$LumenRevision = "2",
     [string]$GoExecutable = "go",
