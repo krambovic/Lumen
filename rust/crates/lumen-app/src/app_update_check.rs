@@ -101,7 +101,7 @@ pub async fn check_app_update(
     {
         let url = str_field(sidecar, "browser_download_url");
         digest = fetch_metadata(&url, proxy_url, |body| {
-            Ok(extract_digest(&String::from_utf8_lossy(body)))
+            Ok(extract_sidecar_digest(&String::from_utf8_lossy(body), &name))
         })
         .await?;
     }
@@ -258,19 +258,35 @@ fn digest_sidecar<'a>(release: &'a Value, name: &str) -> Option<&'a Value> {
     })
 }
 
-fn extract_digest(value: &str) -> String {
+pub(crate) fn extract_digest(value: &str) -> String {
     let value = value.trim().to_ascii_lowercase();
-    let digest: String = value
-        .strip_prefix("sha256:")
-        .unwrap_or(&value)
-        .chars()
-        .filter(|ch| ch.is_ascii_hexdigit())
-        .collect();
-    if digest.len() == 64 {
-        digest
+    let digest = value.strip_prefix("sha256:").unwrap_or(&value).trim();
+    if digest.len() == 64 && digest.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+        digest.to_owned()
     } else {
         String::new()
     }
+}
+
+/// A detached checksum belongs to exactly one asset. Never join hex digits
+/// from filenames, extra lines, or an algorithm other than SHA-256.
+fn extract_sidecar_digest(value: &str, expected: &str) -> String {
+    let line = value.trim();
+    if line.contains(['\n', '\r']) {
+        return String::new();
+    }
+    let plain = extract_digest(line);
+    if !plain.is_empty() {
+        return plain;
+    }
+    if let Some((hash, filename)) = line.split_once(char::is_whitespace) {
+        let filename = filename.trim_start();
+        let filename = filename.strip_prefix('*').unwrap_or(filename);
+        if !expected.is_empty() && filename == expected {
+            return extract_digest(hash);
+        }
+    }
+    String::new()
 }
 
 #[cfg(test)]
@@ -340,5 +356,11 @@ mod tests {
             hash.to_lowercase()
         );
         assert!(extract_digest(&format!("{hash}abcd")).is_empty());
+        let name = "Lumen-Setup-windows-x64.exe";
+        assert_eq!(extract_sidecar_digest(&format!("{hash}  {name}\r\n"), name), hash.to_lowercase());
+        assert_eq!(extract_sidecar_digest(&format!("{hash} *{name}"), name), hash.to_lowercase());
+        assert!(extract_sidecar_digest(&format!("{hash}  wrong.exe"), name).is_empty());
+        assert!(extract_sidecar_digest(&format!("{hash}  {name}\n{hash}"), name).is_empty());
+        assert!(extract_digest(&format!("{hash}!")).is_empty());
     }
 }

@@ -364,22 +364,9 @@ pub fn launch_update_script(script: &Path, elevated: bool) -> Result<bool> {
     Ok(true)
 }
 
-/// `_extract_digest`: keep only hex characters, require a full 64-char digest.
+/// Use the same strict metadata parser as the update checker.
 pub fn extract_digest(value: &str) -> String {
-    let text = value.trim().to_lowercase();
-    let text = match text.strip_prefix("sha256:") {
-        Some(rest) => rest.trim(),
-        None => text.as_str(),
-    };
-    let parts: String = text
-        .chars()
-        .filter(|ch| matches!(ch, '0'..='9' | 'a'..='f'))
-        .collect();
-    if parts.len() == 64 {
-        parts
-    } else {
-        String::new()
-    }
+    crate::app_update_check::extract_digest(value)
 }
 
 /// `_sha256_file`: hash in 1 MiB chunks, no cancellation checks (Python).

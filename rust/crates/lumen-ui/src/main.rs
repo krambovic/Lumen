@@ -4,17 +4,71 @@ use std::{ffi::OsStr, path::Path};
 
 use lumen_core::constants::APP_VERSION;
 
+/// Exercise the real window/renderer and a synthetic empty profile, without
+/// constructing AppBridge (which owns OS integration and background services).
+fn startup_probe() -> bool {
+    use lumen_ui::shell::theme::{self, Theme, ThemeInputs};
+    use std::{cell::Cell, rc::Rc};
+    struct Probe {
+        first_frame: Option<u64>,
+        ready: Rc<Cell<bool>>,
+        profile: lumen_core::models::AppState,
+    }
+    impl eframe::App for Probe {
+        fn ui(&mut self, root: &mut egui::Ui, _: &mut eframe::Frame) {
+            root.label(format!("Lumen {APP_VERSION} · {}", self.profile.nodes.len()));
+            let ctx = root.ctx();
+            let frame = ctx.cumulative_frame_nr();
+            if frame > *self.first_frame.get_or_insert(frame) {
+                self.ready.set(true);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                ctx.request_repaint();
+            }
+        }
+    }
+    let ready = Rc::new(Cell::new(false));
+    let flag = ready.clone();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_visible(false).with_active(false),
+        ..Default::default()
+    };
+    let result = eframe::run_native("Lumen readiness", options, Box::new(move |cc| {
+        let theme = Theme::resolve(&ThemeInputs::default());
+        theme::apply_fonts(&cc.egui_ctx, &theme);
+        theme::apply_visuals(&cc.egui_ctx, &theme);
+        cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        let profile = lumen_core::models::AppState::from_dict(&serde_json::json!({
+            "schema_version": 1, "nodes": [], "subscriptions": [], "settings": {}
+        }));
+        Ok(Box::new(Probe { first_frame: None, ready: flag, profile }))
+    }));
+    result.is_ok() && ready.get()
+}
+
+fn write_probe(path: &Path, startup: bool, probe: impl FnOnce() -> bool) -> bool {
+    use std::io::Write;
+    if !path.is_absolute() || path.parent().and_then(Path::parent).is_none() {
+        return false;
+    }
+    if !startup {
+        return std::fs::write(path, APP_VERSION).is_ok();
+    }
+    if path.exists() || !probe() {
+        return false;
+    }
+    std::fs::File::create_new(path)
+        .and_then(|mut file| file.write_all(APP_VERSION.as_bytes()))
+        .is_ok()
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     for flag in ["--version-file", "--startup-probe-file"] {
         if let Some(index) = args.iter().position(|arg| arg == OsStr::new(flag)) {
             let success = args.get(index + 1).map(Path::new).is_some_and(|path| {
-                if flag == "--version-file"
-                    && (!path.is_absolute() || path.parent().and_then(Path::parent).is_none())
-                {
-                    return false;
-                }
-                std::fs::write(path, APP_VERSION).is_ok()
+                write_probe(path, flag == "--startup-probe-file", startup_probe)
             });
             std::process::exit(if success { 0 } else { 2 });
         }
@@ -24,4 +78,16 @@ fn main() {
         return;
     }
     std::process::exit(lumen_ui::run());
+}
+
+#[test]
+fn readiness_marker_requires_an_actual_frame_and_never_overwrites_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("probe.txt");
+    assert!(!write_probe(&marker, true, || false));
+    assert!(!marker.exists());
+    assert!(write_probe(&marker, true, || true));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), APP_VERSION);
+    assert!(!write_probe(&marker, true, || panic!("existing marker")));
+    assert!(write_probe(&marker, false, || panic!("version must be headless")));
 }
