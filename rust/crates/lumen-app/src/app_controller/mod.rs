@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use lumen_core::bounded_logs::LogRing;
-use lumen_core::constants::{data_dir, log_dir, runtime_dir};
+use lumen_core::constants::{data_dir, log_dir};
 use lumen_core::models::{AppSettings, AppState, Node, RoutingSettings};
 use lumen_core::routing_presets::{normalize_regional_preset, normalize_routing_preset_for_region};
 use lumen_core::secret_scrubber::StreamingSecretScrubber;
@@ -127,6 +127,48 @@ pub enum AppEvent {
     DiagnosticsFinished(Result<PathBuf, String>),
     SubscriptionImportStatus(Option<String>),
     SubscriptionImported(String),
+}
+
+impl AppEvent {
+    /// These low-volume outcomes have independent delivery. A slow UI may
+    /// miss log lines/progress, but must never miss the end of an operation.
+    pub fn is_control(&self) -> bool {
+        matches!(self,
+            Self::AppUpdateChecked(_) | Self::DiagnosticsFinished(_) |
+            Self::SubscriptionImportStatus(_) | Self::SubscriptionImported(_) |
+            Self::ConnectivityTestDone { .. } | Self::WarpGenerated(_) |
+            Self::ResourceUpdateResult(_) | Self::XrayUpdateResult(_) |
+            Self::AdminSettingApplied { .. } | Self::PassphraseRequired |
+            Self::Status { level: "error", .. } | Self::SaveFailed(_) |
+            Self::SpeedTestCancelled { .. } |
+            Self::BulkTaskProgress { completed: true, .. }
+        )
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ControllerEvents {
+    broadcast: tokio::sync::broadcast::Sender<AppEvent>,
+    control: Option<UnboundedSender<AppEvent>>,
+}
+
+impl ControllerEvents {
+    fn new(capacity: usize) -> Self {
+        Self { broadcast: tokio::sync::broadcast::channel(capacity).0, control: None }
+    }
+
+    fn attach_ui(&mut self) -> UnboundedReceiver<AppEvent> {
+        let (tx, rx) = unbounded_channel();
+        self.control = Some(tx);
+        rx
+    }
+
+    fn send(&self, event: AppEvent) -> Result<usize, tokio::sync::broadcast::error::SendError<AppEvent>> {
+        if event.is_control() && let Some(control) = &self.control {
+            let _ = control.send(event.clone());
+        }
+        self.broadcast.send(event)
+    }
 }
 
 /// Python `live_metrics_updated` payload (dict sample or an empty reset).
@@ -297,7 +339,7 @@ pub(crate) struct Signatures {
 /// Owns all application state, engine managers, services and the event loop.
 pub struct AppController {
     // ── signal/completion plumbing ─────────────────────────────────────────
-    events: tokio::sync::broadcast::Sender<AppEvent>,
+    events: ControllerEvents,
     tasks: (UnboundedSender<ControllerTask>, UnboundedReceiver<ControllerTask>),
     internal: (UnboundedSender<InternalEvent>, UnboundedReceiver<InternalEvent>),
     stop_requested: bool,
@@ -425,14 +467,19 @@ impl AppController {
 
     /// Constructor with an explicit state file (tests and alternative roots).
     pub fn with_storage(storage: StateStorage) -> Self {
+        let _ = lumen_core::logging::configure_logging(&log_dir());
+        Self::setup_native(Self::with_data_root(storage, data_dir()))
+    }
+
+    /// Build a controller at an explicit root without native startup effects
+    /// (global logging, DNS cache, crash log inspection or proxy reconciliation).
+    pub fn with_data_root(storage: StateStorage, root: &std::path::Path) -> Self {
         let (task_tx, task_rx) = unbounded_channel();
         let (internal_tx, internal_rx) = unbounded_channel();
-        let (event_tx, _) = tokio::sync::broadcast::channel(1024);
+        let event_tx = ControllerEvents::new(1024);
 
-        // Python configures logging in `__init__` before any other work.
-        let _ = lumen_core::logging::configure_logging(&log_dir());
-
-        let controller = Self {
+        let runtime = root.join("runtime");
+        Self {
             events: event_tx,
             tasks: (task_tx, task_rx),
             internal: (internal_tx, internal_rx),
@@ -448,10 +495,10 @@ impl AppController {
                 core_log_flush: Some(Instant::now() + Duration::from_millis(50)),
                 ..Timers::default()
             },
-            xray: XrayManager::new(),
-            singbox: SingBoxManager::new(),
+            xray: XrayManager::with_config_path(runtime.join("xray_config.json")),
+            singbox: SingBoxManager::with_config_path(runtime.join("singbox_config.json")),
             zapret: ZapretManager::new(),
-            proxy: ProxyManager::new(runtime_dir()),
+            proxy: ProxyManager::new(runtime),
             discord_proxy: DiscordProxyManager::new(),
             network_monitor: None,
             recent_logs: Arc::new(LogRing::new(5000).expect("recent log ring")),
@@ -464,7 +511,7 @@ impl AppController {
             routine_log_count: 0,
             tun_log_count: 0,
             repeated_connection_failures: BTreeMap::new(),
-            profiles: std::cell::RefCell::new(crate::profile_service::ProfileService::default()),
+            profiles: std::cell::RefCell::new(crate::profile_service::ProfileService::new(root.to_path_buf())),
             singbox_cache: crate::config_documents::SingboxDocumentCache::default(),
             parsed_singbox_document: None,
             workers: WorkerService::default(),
@@ -474,7 +521,7 @@ impl AppController {
             country_resolver: crate::node_runtime_service::CountryResolver::default(),
             resource_updates: Vec::new(),
             pending_resource_disconnects: Vec::new(),
-            traffic_history: TrafficHistoryStorage::new(),
+            traffic_history: TrafficHistoryStorage::with_path(root.join("traffic_history.json")),
             save_queue: persistence::SaveQueue::default(),
             background_tasks: startup_admin::BackgroundTasks::default(),
             windows_prefs: startup_admin::WindowsPrefsQueue::default(),
@@ -502,8 +549,10 @@ impl AppController {
             startup_generation: Arc::new(AtomicU64::new(0)),
             startup_io_lock: Arc::new(parking_lot::Mutex::new(())),
             diagnostics_exports: Vec::new(),
-        };
+        }
+    }
 
+    fn setup_native(mut controller: Self) -> Self {
         // `bootstrap_dns.configure_cache(DATA_DIR / "bootstrap-lkg.json")`.
         lumen_core::config::bootstrap_dns::configure_cache(Some(
             data_dir().join("bootstrap-lkg.json"),
@@ -529,7 +578,12 @@ impl AppController {
     /// Receive half for UI observers (Python signal connections). Late
     /// subscribers miss earlier signals, like re-connected Qt signals.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<AppEvent> {
-        self.events.subscribe()
+        self.events.broadcast.subscribe()
+    }
+
+    /// Attach the sole UI receiver. Ordinary subscribers still see every event.
+    pub fn subscribe_control(&mut self) -> UnboundedReceiver<AppEvent> {
+        self.events.attach_ui()
     }
 
     pub fn traffic_history(&self) -> &TrafficHistoryStorage {
@@ -827,6 +881,10 @@ impl AppController {
 impl AppController {
     pub fn profile_loaded(&self) -> bool {
         self.load_state == LoadState::Loaded
+    }
+
+    pub fn transition_in_progress(&self) -> bool {
+        self.transitions.active || self.transitions.pending || self.transitions.scheduled
     }
 
     pub fn selected_node(&self) -> Option<Node> {

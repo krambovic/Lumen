@@ -7,7 +7,6 @@ use tempfile::tempdir;
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::profile_service::ProfileService;
 use crate::runtime_services::handle_unexpected_disconnect;
 
 #[tokio::test]
@@ -30,10 +29,23 @@ async fn shell_driver_preserves_controller_events_across_iterations() {
 pub(crate) fn test_controller() -> (AppController, tempfile::TempDir) {
     let root = tempdir().expect("temp root");
     let storage = lumen_core::storage::StateStorage::new(root.path().join("state.json"));
-    let mut controller = AppController::with_storage(storage);
-    controller.profiles = std::cell::RefCell::new(ProfileService::new(root.path().to_path_buf()));
+    let mut controller = AppController::with_data_root(storage, root.path());
     controller.state.settings.enable_system_proxy = false;
     (controller, root)
+}
+
+#[test]
+fn audit_completion_survives_log_overflow_exactly_once() {
+    let mut hub = ControllerEvents::new(2);
+    let mut logs = hub.broadcast.subscribe();
+    let mut control = hub.attach_ui();
+    hub.send(AppEvent::DiagnosticsFinished(Ok(PathBuf::from("a.zip")))).unwrap();
+    for _ in 0..2048 {
+        hub.send(AppEvent::LogLine("test".into())).unwrap();
+    }
+    assert!(matches!(logs.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))));
+    assert!(matches!(control.try_recv(), Ok(AppEvent::DiagnosticsFinished(Ok(path))) if path == PathBuf::from("a.zip")));
+    assert!(control.try_recv().is_err());
 }
 
 #[test]

@@ -129,7 +129,7 @@ impl SaveQueue {
     /// background write worker.
     pub fn enqueue(
         &self,
-        events: &tokio::sync::broadcast::Sender<AppEvent>,
+        events: &super::ControllerEvents,
         storage: &Arc<StateStorage>,
         snapshot: AppState,
     ) {
@@ -187,7 +187,7 @@ impl SaveQueue {
 
 fn write_pending_states(
     queue: Arc<(Mutex<QueueState>, Condvar)>,
-    events: tokio::sync::broadcast::Sender<AppEvent>,
+    events: super::ControllerEvents,
 ) {
     let (lock, signal) = &*queue;
     loop {

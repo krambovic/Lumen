@@ -222,6 +222,9 @@ pub struct AppBridge {
     zapret_presets_cache: Mutex<Option<(std::time::Instant, Vec<Value>)>>,
     runtime: Arc<tokio::runtime::Runtime>,
     event_rx: broadcast::Receiver<AppEvent>,
+    control_rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    needs_resync: bool,
+    loaded_cached: bool,
     pump: Option<PumpHandle>,
 
     pub node_model: NodeListModel,
@@ -683,13 +686,15 @@ impl AppBridge {
     }
 
     /// Constructor with a pre-built controller (tests, custom storage roots).
-    pub fn with_controller(controller: AppController) -> Self {
+    pub fn with_controller(mut controller: AppController) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(2)
             .build()
             .expect("bridge tokio runtime");
         let event_rx = controller.subscribe();
+        let control_rx = controller.subscribe_control();
+        let loaded_cached = controller.profile_loaded();
         let task_sender = controller.task_sender();
         let locked = controller.locked;
         let language = "en".to_string();
@@ -701,6 +706,9 @@ impl AppBridge {
             zapret_presets_cache: Mutex::new(None),
             runtime: Arc::new(runtime),
             event_rx,
+            control_rx,
+            needs_resync: false,
+            loaded_cached,
             pump: None,
             node_model: NodeListModel::new(),
             dashboard_nodes: DashboardNodeProxy::new("manual"),
@@ -939,35 +947,10 @@ impl AppBridge {
 
     /// Python `load` — load persisted state and push initial snapshots.
     pub fn load(&mut self) {
-        let load_ok = {
-            let mut controller = self.controller.lock();
-            controller.load()
-        };
-        if !load_ok {
-            self.push_initial_snapshot();
-            return;
+        self.loaded_cached = self.controller.lock().load();
+        if self.loaded_cached {
+            self.controller.lock().schedule_startup_subscription_refresh();
         }
-        let settings = {
-            let mut controller = self.controller.lock();
-            controller.schedule_startup_subscription_refresh();
-            self.node_groups_cached = controller
-                .state
-                .nodes
-                .iter()
-                .map(|node| node.group.clone())
-                .collect();
-            self.manual_groups_cached = controller.state.manual_groups.clone();
-            self.subscriptions_cached = controller.state.subscriptions.clone();
-            controller.state.settings.clone()
-        };
-        self.filter_group = settings.node_filter_group.trim().to_string();
-        self.sort_key = if settings.node_sort_key.is_empty() {
-            "manual".to_string()
-        } else {
-            settings.node_sort_key.clone()
-        };
-        self.sort_asc = settings.node_sort_ascending;
-        self.dashboard_nodes.set_sort_key(&self.sort_key);
         self.push_initial_snapshot();
         // The recurring subscription timer and the app/resource update checks
         // from Python `QTimer.singleShot` are handled by
@@ -976,33 +959,39 @@ impl AppBridge {
     }
 
     fn push_initial_snapshot(&mut self) {
-        let (settings, routing, selected, connected, desired, locked) = {
-            let controller = self.controller.lock();
-            let nodes = self.sorted_nodes(self.filtered_nodes(&controller.state.nodes));
-            self.node_model.set_runtime_support(true);
-            self.node_model
-                .set_nodes(nodes, controller.state.selected_node_id.as_deref());
-            let selected = controller.selected_node();
-            let connected = controller.connected;
-            let desired = controller.runtime.desired_connected;
-            (
-                controller.state.settings.clone(),
-                controller.state.routing.clone(),
-                selected,
-                connected,
-                desired,
-                controller.locked,
-            )
+        // Take one coherent snapshot. If the owner just started a transition,
+        // retry next frame rather than blocking on any of its expensive work.
+        let owner = Arc::clone(&self.controller);
+        let Some(controller) = owner.try_lock() else {
+            self.needs_resync = true;
+            return;
         };
-        self.locked = locked;
+        let state = &controller.state;
+        let selected = controller.selected_node();
+        let connected = controller.connected;
+        let desired = controller.runtime.desired_connected;
+        let transitioning = controller.transition_in_progress();
+        self.locked = controller.locked;
+        self.loaded_cached = controller.profile_loaded();
+        self.on_settings_changed_inner(state.settings.clone());
+        self.node_groups_cached = state.nodes.iter().map(|node| node.group.clone()).collect();
+        self.manual_groups_cached = state.manual_groups.clone();
+        self.subscriptions_cached = state.subscriptions.clone();
+        let nodes = self.sorted_nodes(self.filtered_nodes(&state.nodes));
+        self.node_model.set_nodes(nodes, state.selected_node_id.as_deref());
+        self.routing_cached = state.routing.clone();
+        drop(controller);
+        self.needs_resync = false;
         self.on_selection_changed_inner(selected);
-        self.routing_mode = routing.mode.clone();
-        self.routing_cached = routing;
+        self.routing_mode = self.routing_cached.mode.clone();
         self.changes.routing = true;
-        self.apply_settings_snapshot(&settings);
+        self.changes.subscriptions = true;
+        self.changes.node_filters = true;
+        self.changes.locked = true;
         self.transition_target_connected = desired || connected;
         self.transition_connecting = self.transition_target_connected;
         self.on_connection_changed_inner(connected);
+        self.on_transition(transitioning);
     }
 
     /// Python `startDeferred`.
@@ -1105,16 +1094,32 @@ impl AppBridge {
         }
         loop {
             match self.event_rx.try_recv() {
+                Ok(event) if event.is_control() => continue,
                 Ok(event) if busy && !Self::lock_free_event(&event) => {
                     self.deferred_events.push_back(event);
                 }
                 Ok(event) => self.on_controller_event(event),
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    self.needs_resync = true;
+                    continue;
+                }
                 Err(broadcast::error::TryRecvError::Closed)
                 | Err(broadcast::error::TryRecvError::Empty) => {
                     break;
                 }
             }
+        }
+        while let Ok(event) = self.control_rx.try_recv() {
+            if busy && !Self::lock_free_event(&event) {
+                self.deferred_events.push_back(event);
+            } else {
+                self.on_controller_event(event);
+            }
+        }
+        if self.needs_resync && !busy {
+            // Recover from the latest state instead of replaying incomplete
+            // deltas from a receiver that fell behind a log burst.
+            self.push_initial_snapshot();
         }
     }
 
@@ -7460,6 +7465,48 @@ mod file_import_tests {
         assert!(bridge.take_events().iter().any(
             |event| matches!(event, UiEvent::NodeImported(id) if id == &imported.id)
         ));
+    }
+}
+
+#[cfg(test)]
+mod audit_bridge_tests {
+    use super::*;
+
+    fn isolated_bridge() -> (AppBridge, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let storage = lumen_core::storage::StateStorage::new(root.path().join("state.json"));
+        let controller = AppController::with_data_root(storage, root.path());
+        (AppBridge::with_controller(controller), root)
+    }
+
+    #[test]
+    fn lagged_bridge_recovers_state_and_both_completion_buttons() {
+        let (mut bridge, _root) = isolated_bridge();
+        bridge.diagnostics_exporting = true;
+        bridge.update_check = Some(bridge.runtime.spawn(async {}));
+        bridge.busy = true;
+        {
+            let mut owner = bridge.controller.lock();
+            owner.state.settings.release_channel = "beta".into();
+            owner.state.manual_groups = vec!["B".into()];
+            owner.state.subscriptions = vec![json!({"id":"fixture"})];
+            owner.report_diagnostics(Err("synthetic".into()));
+            owner.report_app_update_check(Ok(None));
+            for _ in 0..1100 {
+                owner.log("fixture");
+            }
+        }
+        bridge.pump();
+        assert!(!bridge.diagnostics_exporting);
+        assert!(!bridge.app_update_in_progress());
+        assert!(!bridge.busy);
+        assert!(!bridge.needs_resync);
+        assert_eq!(bridge.release_channel(), "prerelease");
+        assert_eq!(bridge.manual_groups_cached, vec!["B"]);
+        assert_eq!(bridge.subscriptions_cached, vec![json!({"id":"fixture"})]);
+        let completions = bridge.take_events().into_iter()
+            .filter(|event| matches!(event, UiEvent::AppUpdateState(v) if v["phase"] == "uptodate")).count();
+        assert_eq!(completions, 1);
     }
 }
 
