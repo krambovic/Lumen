@@ -2432,6 +2432,7 @@ impl AppController {
     /// Python `load`: with subscriptions and auto update on, refresh them
     /// once 3 s after the profile opens, besides the recurring timer.
     pub fn schedule_startup_subscription_refresh(&mut self) {
+        self.timers.delayed.retain(|(_, action)| !matches!(action, DelayedAction::StartupSubscriptionRefresh));
         if self.profile_loaded()
             && !self.state.subscriptions.is_empty()
             && self.state.settings.subscription_auto_update_minutes > 0

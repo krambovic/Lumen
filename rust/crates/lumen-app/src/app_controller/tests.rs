@@ -67,6 +67,32 @@ fn audit_old_timeout_or_completion_cannot_consume_the_new_wait() {
 }
 
 #[test]
+fn audit_password_unlock_arms_refresh_once_and_zero_disables_it() {
+    let _guard = crate::test_support::CONSENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut c, _root) = test_controller();
+    c.state.settings.tun_mode = false;
+    c.state.settings.diagnostics_upload_enabled = false;
+    c.state.settings.subscription_auto_update_minutes = 30;
+    c.state.subscriptions = vec![serde_json::json!({"id":"fixture","url":"https://test.invalid/"})];
+    c.storage.set_passphrase("fixture-password");
+    c.storage.save(&c.state).unwrap();
+    c.storage.set_passphrase("");
+    assert!(!c.load());
+    assert!(c.subscriptions.auto_refresh_deadline().is_none());
+    assert!(c.set_data_passphrase("fixture-password"));
+    let deadline = c.subscriptions.auto_refresh_deadline().unwrap();
+    assert_eq!(c.timers.delayed.iter().filter(|(_, action)| matches!(action, DelayedAction::StartupSubscriptionRefresh)).count(), 1);
+    c.refresh_subscriptions_automatically(Some(deadline - Duration::from_secs(1)));
+    assert_eq!(c.subscriptions.auto_refresh_deadline(), Some(deadline));
+    let mut settings = c.state.settings.clone();
+    settings.subscription_auto_update_minutes = 0;
+    c.update_settings(settings);
+    assert!(c.subscriptions.auto_refresh_deadline().is_none());
+    assert!(!c.timers.delayed.iter().any(|(_, action)| matches!(action, DelayedAction::StartupSubscriptionRefresh)));
+    assert!(c.save_queue.flush(Duration::from_secs(30)));
+}
+
+#[test]
 fn audit_export_uses_unsaved_snapshot_without_mutating_the_profile() {
     let (mut c, root) = test_controller();
     c.load_state = LoadState::Loaded;

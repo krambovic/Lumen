@@ -305,7 +305,7 @@ impl AppController {
         }
         migrated = apply_masque_direct_update_once(&mut self.state) || migrated;
         migrated = apply_dns_defaults_update_once(&mut self.state) || migrated;
-        if !lumen_platform::startup::is_process_elevated() && self.state.settings.tun_mode {
+        if self.state.settings.tun_mode && !lumen_platform::startup::is_process_elevated() {
             // Preserve the usable proxy-only application instead of letting a
             // saved TUN preference make non-admin startup fail completely.
             self.state.settings.tun_mode = false;
@@ -314,6 +314,8 @@ impl AppController {
         if migrated {
             self.save();
         }
+        self.subscriptions.reconfigure_auto_refresh(&self.state, Instant::now());
+        self.schedule_startup_subscription_refresh();
         self.emit(AppEvent::NodesChanged);
         self.emit(AppEvent::SelectionChanged(self.selected_node()));
         self.emit(AppEvent::RoutingChanged);
@@ -460,6 +462,14 @@ impl AppController {
         let old_firefox_proxy = old.firefox_proxy_integration;
         let old_diagnostics_upload = old.diagnostics_upload_enabled;
         self.state.settings = settings.clone();
+        if old.subscription_auto_update_minutes != settings.subscription_auto_update_minutes {
+            self.subscriptions.reconfigure_auto_refresh(&self.state, Instant::now());
+            if settings.subscription_auto_update_minutes <= 0 {
+                self.timers.delayed.retain(|(_, action)| {
+                    !matches!(action, DelayedAction::StartupSubscriptionRefresh)
+                });
+            }
+        }
         if old_diagnostics_upload != settings.diagnostics_upload_enabled {
             self.configure_diagnostics_upload();
         }

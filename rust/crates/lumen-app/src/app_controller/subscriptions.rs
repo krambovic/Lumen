@@ -2,7 +2,6 @@
 //! ported `NodeService` and `SubscriptionDispatcher`.
 
 use std::collections::HashSet;
-use std::time::Instant;
 
 use lumen_core::models::Node;
 use serde_json::Value;
@@ -447,6 +446,6 @@ impl AppController {
         for event in events {
             self.dispatch_subscription_event(event);
         }
-        self.subscriptions.reconfigure_auto_refresh(&self.state, Instant::now());
+        // Completion must not postpone or resurrect the recurring timer.
     }
 }

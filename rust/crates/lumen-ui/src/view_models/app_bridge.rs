@@ -948,14 +948,8 @@ impl AppBridge {
     /// Python `load` — load persisted state and push initial snapshots.
     pub fn load(&mut self) {
         self.loaded_cached = self.controller.lock().load();
-        if self.loaded_cached {
-            self.controller.lock().schedule_startup_subscription_refresh();
-        }
         self.push_initial_snapshot();
-        // The recurring subscription timer and the app/resource update checks
-        // from Python `QTimer.singleShot` are handled by
-        // `start_deferred_services` + `subscription_refresh_timer`; the 3 s
-        // startup subscription refresh is scheduled above.
+        // Both timers belong to profile activation, including unlock/import.
     }
 
     fn push_initial_snapshot(&mut self) {
