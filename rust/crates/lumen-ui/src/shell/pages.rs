@@ -64,6 +64,8 @@ pub struct PageContext<'a> {
 
 #[derive(Default)]
 pub struct ShellHooks {
+    pub config_draft_pending: bool,
+    pub profile_imported: bool,
     /// `win.currentIndex = 3` from `SettingsPage.onOpenConfigsRequested`.
     pub open_configs_requested: bool,
 }
@@ -118,7 +120,18 @@ fn render_page_body(
         Page::Logs => state.logs.render(ui, page_ctx),
         Page::History => state.history.render(ui, page_ctx),
         Page::Updates => state.updates.render(ui, page_ctx),
-        Page::Settings => state.settings.render(ui, page_ctx),
+        Page::Settings => {
+            page_ctx.shell.config_draft_pending = state.configs.has_unsaved_edits();
+            state.settings.render(ui, page_ctx);
+            if page_ctx.shell.profile_imported {
+                // Never let an editor from profile A write into profile B.
+                state.configs = Default::default();
+                state.nodes = Default::default();
+                state.node_qr = Default::default();
+                state.routing = Default::default();
+                state.dashboard = Default::default();
+            }
+        }
         Page::About => state.about.render(ui, page_ctx),
     }
 }

@@ -286,7 +286,7 @@ impl SettingsPage {
                     _ => page.shell.open_configs_requested = self.data(ui, theme, bridge, compact),
                 }
             });
-        self.backup_dialog(page.ctx, theme, bridge);
+        self.backup_dialog(page.ctx, theme, bridge, page.shell);
         if self.reset {
             self.reset_dialog(page.ctx, theme, bridge);
         }
@@ -1336,16 +1336,21 @@ impl SettingsPage {
         configs
     }
 
-    fn backup_dialog(&mut self, ctx: &Context, theme: &Theme, bridge: &mut AppBridge) {
+    fn backup_dialog(&mut self, ctx: &Context, theme: &Theme, bridge: &mut AppBridge, hooks: &mut super::ShellHooks) {
         use crate::shell::fluent_dialog::{DialogAction, FluentDialog};
         let Some(dialog) = self.backup.as_mut() else { return };
         let importing = dialog.importing;
+        let blocked = importing && hooks.config_draft_pending;
         let label = if importing { "Импортировать" } else { "Экспортировать" };
         let action = FluentDialog::new("profile-backup", tr("Резервная копия", &[]), 490.0)
             .ok(tr(label, &[]))
-            .ok_enabled(dialog.ready())
+            .ok_enabled(!blocked && dialog.ready())
             .show(ctx, theme, |ui| {
                 ui.label(dialog.path.file_name().unwrap_or_default().to_string_lossy().as_ref());
+                if blocked {
+                    ui.colored_label(theme.danger, "Сначала сохраните или отмените правки в разделе «Конфиги».");
+                    return;
+                }
                 if importing {
                     ui.label("Текущий профиль будет заменён. Введите пароль копии или оставьте поле пустым для открытого файла.");
                 } else {
@@ -1368,9 +1373,13 @@ impl SettingsPage {
                     }
                 }
             });
-        if action == DialogAction::Accept && dialog.ready() {
+        if action == DialogAction::Accept && !blocked && dialog.ready() {
             if importing {
-                bridge.import_backup(&dialog.path, &dialog.password);
+                if !bridge.import_backup(&dialog.path, &dialog.password) {
+                    dialog.password.clear();
+                    return;
+                }
+                hooks.profile_imported = true;
                 self.subscription = None;
                 self.dns = None;
             } else {

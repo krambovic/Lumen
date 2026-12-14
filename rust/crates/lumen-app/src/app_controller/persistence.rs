@@ -314,15 +314,37 @@ impl AppController {
         if migrated {
             self.save();
         }
+        self.activate_profile();
+        true
+    }
+
+    /// The same activation path is used by startup, password unlock, and
+    /// confirmed imports. Retire jobs before publishing the new snapshot.
+    fn activate_profile(&mut self) {
+        self.profile_generation = self.profile_generation.wrapping_add(1);
+        self.startup_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cancel_tests();
+        self.workers.stop_workers();
+        self.subscriptions.clear_batches(|_| {});
+        self.timers.country_detect = Default::default();
+        self.timers.delayed.retain(|(_, action)| !matches!(action,
+            DelayedAction::CountryDetectBatch | DelayedAction::StartCountryIpResolution |
+            DelayedAction::StartupSubscriptionRefresh | DelayedAction::SyncZapret |
+            DelayedAction::ZapretBindingTimeout { .. } | DelayedAction::ZapretPreConnectTimeout { .. }
+        ));
+        self.zapret_scope_token = self.zapret_scope_token.wrapping_add(1);
+        self.zapret_waits = Default::default();
+        self.parsed_singbox_document = None;
+        self.singbox_cache = Default::default();
+        self.configure_diagnostics_upload();
         self.subscriptions.reconfigure_auto_refresh(&self.state, Instant::now());
         self.schedule_startup_subscription_refresh();
+        self.emit(AppEvent::SubscriptionImportStatus(None));
+        self.emit(AppEvent::SettingsChanged(self.state.settings.clone()));
         self.emit(AppEvent::NodesChanged);
         self.emit(AppEvent::SelectionChanged(self.selected_node()));
         self.emit(AppEvent::RoutingChanged);
-        self.emit(AppEvent::SettingsChanged(self.state.settings.clone()));
-        self.configure_diagnostics_upload();
         self.emit(AppEvent::SubscriptionsChanged);
-        true
     }
 
     /// Python `_migrate_sort_order`.
@@ -522,29 +544,46 @@ impl AppController {
     }
 
     /// Python `import_backup`.
-    pub fn import_backup(&mut self, path: &Path, passphrase: &str) {
+    pub fn import_backup(&mut self, path: &Path, passphrase: &str) -> bool {
         if !self.profile_loaded() {
             self.emit_status("warning", "Сначала откройте зашифрованный профиль");
-            return;
+            return false;
         }
-        match self.storage.import_backup(path, passphrase) {
-            Ok(state) => {
-                self.state = state;
-                self.parsed_singbox_document = None;
-                self.save();
-                self.emit(AppEvent::NodesChanged);
-                self.emit(AppEvent::SelectionChanged(self.selected_node()));
-                self.emit(AppEvent::RoutingChanged);
-                self.emit(AppEvent::SettingsChanged(self.state.settings.clone()));
-                self.emit_status("success", "Резервная копия импортирована");
-            }
+        if self.connected || self.runtime.desired_connected || self.transition_in_progress() {
+            self.emit_status("warning", "Перед импортом отключитесь и дождитесь завершения операции");
+            return false;
+        }
+        let state = match self.storage.import_backup(path, passphrase) {
+            Ok(state) => state,
             Err(error) => {
-                self.emit_status(
-                    "error",
-                    &format!("Не удалось импортировать резервную копию: {error}"),
-                );
+                self.emit_status("error", &format!("Не удалось импортировать резервную копию: {error}"));
+                return false;
             }
+        };
+        // Do not race an older queued save, and never publish an imported
+        // profile that could not be committed using the current protection.
+        self.flush_scheduled_save();
+        if !self.save_queue.flush(Duration::from_secs(5)) {
+            self.emit_status("error", "Не удалось сохранить текущий профиль. Импорт отменён.");
+            return false;
         }
+        if let Err(error) = self.storage.save(&state) {
+            self.emit_status("error", &format!("Не удалось сохранить импортированный профиль: {error}"));
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.state, state);
+        self.timers.save_deadline = None;
+        self.activate_profile();
+        let old = &previous.settings;
+        let new = &self.state.settings;
+        let startup = old.launch_on_startup != new.launch_on_startup
+            || (new.launch_on_startup && old.launch_in_tray_on_startup != new.launch_in_tray_on_startup);
+        let admin = old.always_run_as_admin != new.always_run_as_admin;
+        if startup || admin {
+            self.queue_windows_preferences(startup, admin);
+        }
+        self.emit_status("success", "Резервная копия импортирована");
+        true
     }
 }
 

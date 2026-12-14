@@ -67,6 +67,46 @@ fn audit_old_timeout_or_completion_cannot_consume_the_new_wait() {
 }
 
 #[test]
+fn audit_import_switches_snapshot_and_deadlines_after_a_pending_save() {
+    let _guard = crate::test_support::CONSENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut c, root) = test_controller();
+    c.load_state = LoadState::Loaded;
+    c.state.settings.diagnostics_upload_enabled = false;
+    c.state.settings.subscription_auto_update_minutes = 0;
+    c.state.manual_groups = vec!["A".into()];
+    c.schedule_save();
+    let mut b = c.state.clone();
+    b.manual_groups = vec!["B".into()];
+    b.subscriptions = vec![serde_json::json!({"id":"fixture","url":"https://test.invalid/"})];
+    b.settings.subscription_auto_update_minutes = 30;
+    let backup = root.path().join("backup.json");
+    c.storage.export_snapshot(&b, &backup, "").unwrap();
+    let mut events = c.subscribe();
+    let before = Instant::now();
+    assert!(c.import_backup(&backup, ""));
+    assert_eq!(c.profile_generation, 1);
+    assert_eq!(c.state.manual_groups, b.manual_groups);
+    assert_eq!(c.storage.load().unwrap().manual_groups, b.manual_groups);
+    assert!(c.subscriptions.auto_refresh_deadline().unwrap() >= before + Duration::from_secs(1800));
+    assert_eq!(c.timers.delayed.iter().filter(|(_, action)| matches!(action, DelayedAction::StartupSubscriptionRefresh)).count(), 1);
+    let mut subscription_events = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, AppEvent::SubscriptionsChanged) {
+            subscription_events += 1;
+        }
+    }
+    assert_eq!(subscription_events, 1);
+    let mut settings = c.state.settings.clone();
+    settings.subscription_auto_update_minutes = 0;
+    c.update_settings(settings.clone());
+    assert!(c.subscriptions.auto_refresh_deadline().is_none());
+    assert!(!c.timers.delayed.iter().any(|(_, action)| matches!(action, DelayedAction::StartupSubscriptionRefresh)));
+    settings.subscription_auto_update_minutes = 60;
+    c.update_settings(settings);
+    assert!(c.subscriptions.auto_refresh_deadline().unwrap() >= before + Duration::from_secs(3600));
+}
+
+#[test]
 fn audit_password_unlock_arms_refresh_once_and_zero_disables_it() {
     let _guard = crate::test_support::CONSENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut c, _root) = test_controller();
@@ -103,6 +143,10 @@ fn audit_export_uses_unsaved_snapshot_without_mutating_the_profile() {
     let backup = root.path().join("backup.enc");
     c.export_backup(&backup, "fixture-password");
     assert!(c.storage.import_backup(&backup, "").is_err());
+    assert!(!c.import_backup(&backup, "wrong-password"));
+    assert_eq!(c.profile_generation, 0);
+    assert_eq!(c.state.manual_groups, vec!["new"]);
+    assert!(c.timers.save_pending);
     assert_eq!(c.storage.import_backup(&backup, "fixture-password").unwrap().manual_groups, c.state.manual_groups);
     assert_eq!(c.storage.load().unwrap().manual_groups, vec!["saved"]);
 }

@@ -442,10 +442,11 @@ impl AppController {
     pub(crate) fn start_country_ip_resolution(&mut self) {
         let nodes = self.state.nodes.clone();
         let sender = self.internal.0.clone();
+        let generation = self.profile_generation;
         self.country_resolver
             .start_country_ip_resolution(&nodes, move |results| {
                 let _ =
-                    sender.send(crate::app_controller::InternalEvent::CountriesResolved(results));
+                    sender.send(crate::app_controller::InternalEvent::CountriesResolved(generation, results));
             });
     }
 

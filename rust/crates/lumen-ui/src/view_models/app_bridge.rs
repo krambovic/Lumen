@@ -1612,6 +1612,7 @@ impl AppBridge {
     fn on_settings_changed_inner(&mut self, settings: AppSettings) {
         let new_language = settings.language.clone();
         let language_changed = new_language != self.language;
+        self.read_cache.lock().clear();
         self.apply_settings_snapshot(&settings);
         if language_changed {
             self.changes.language = true;
@@ -3184,8 +3185,17 @@ impl AppBridge {
     }
 
     /// Python `importBackup` minus the Qt file dialog.
-    pub fn import_backup(&mut self, path: &Path, passphrase: &str) {
-        self.controller.lock().import_backup(path, passphrase);
+    pub fn import_backup(&mut self, path: &Path, passphrase: &str) -> bool {
+        if !self.controller.lock().import_backup(path, passphrase) {
+            return false;
+        }
+        self.filter_text.clear();
+        self.running_tests.clear();
+        self.pending_regional_preset.clear();
+        self.pending_network_mode.clear();
+        self.pending_conflict_processes.clear();
+        self.push_initial_snapshot();
+        true
     }
 
     /// Python `resetSettingsToDefaults`.

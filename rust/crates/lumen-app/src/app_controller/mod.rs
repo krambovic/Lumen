@@ -190,7 +190,7 @@ pub(crate) enum InternalEvent {
     /// `request_transition` from a worker context (queued signal).
     Transition(String),
     /// Country IP resolution finished (NodeService flow).
-    CountriesResolved(BTreeMap<String, String>),
+    CountriesResolved(u64, BTreeMap<String, String>),
     /// Zapret trusted-DoH server lookup finished.
     ZapretServerIps {
         purpose: ZapretResolve,
@@ -352,6 +352,7 @@ pub(crate) struct Signatures {
 pub struct AppController {
     // ── signal/completion plumbing ─────────────────────────────────────────
     events: ControllerEvents,
+    pub(crate) profile_generation: u64,
     tasks: (UnboundedSender<ControllerTask>, UnboundedReceiver<ControllerTask>),
     internal: (UnboundedSender<InternalEvent>, UnboundedReceiver<InternalEvent>),
     stop_requested: bool,
@@ -494,6 +495,7 @@ impl AppController {
         let runtime = root.join("runtime");
         Self {
             events: event_tx,
+            profile_generation: 0,
             tasks: (task_tx, task_rx),
             internal: (internal_tx, internal_rx),
             stop_requested: false,
@@ -724,8 +726,10 @@ impl AppController {
         match event {
             InternalEvent::SetDiscordProxy(enabled) => self.set_discord_proxy_enabled(enabled).await,
             InternalEvent::Transition(reason) => self.request_transition(&reason),
-            InternalEvent::CountriesResolved(results) => {
-                self.on_countries_resolved(&results);
+            InternalEvent::CountriesResolved(generation, results) => {
+                if generation == self.profile_generation {
+                    self.on_countries_resolved(&results);
+                }
             }
             InternalEvent::ZapretServerIps {
                 purpose,

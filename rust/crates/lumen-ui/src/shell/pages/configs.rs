@@ -120,6 +120,10 @@ pub(super) struct ConfigsPage {
 }
 
 impl ConfigsPage {
+    pub(super) fn has_unsaved_edits(&self) -> bool {
+        self.editors.iter().flatten().any(Editor::dirty)
+    }
+
     pub(super) fn render(&mut self, ui: &mut Ui, page: &mut PageContext<'_>) {
         let theme = page.theme;
         let bridge = &mut *page.bridge;
@@ -761,6 +765,17 @@ fn format_json(text: &str) -> serde_json::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_import_guard_checks_both_editors() {
+        let mut page = ConfigsPage::default();
+        page.editors[0] = Some(Editor::default());
+        assert!(!page.has_unsaved_edits());
+        page.editors[1] = Some(Editor { text: "{".into(), ..Default::default() });
+        assert!(page.has_unsaved_edits());
+        page.editors.swap(0, 1);
+        assert!(page.has_unsaved_edits());
+    }
 
     #[test]
     fn applying_invalid_json_never_marks_it_saved_in_any_language() {
