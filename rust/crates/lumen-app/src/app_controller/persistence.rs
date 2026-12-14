@@ -115,6 +115,7 @@ struct QueueState {
     worker_running: bool,
     shutdown: bool,
     completed_generation: u64,
+    saved_generation: u64,
     queued_generation: u64,
 }
 
@@ -133,6 +134,18 @@ impl SaveQueue {
         storage: &Arc<StateStorage>,
         snapshot: AppState,
     ) {
+        self.enqueue_with(events, storage, snapshot, |work| {
+            std::thread::Builder::new().name("state-save".into()).spawn(work).map(|_| ())
+        });
+    }
+
+    fn enqueue_with(
+        &self,
+        events: &super::ControllerEvents,
+        storage: &Arc<StateStorage>,
+        snapshot: AppState,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) {
         let (lock, signal) = &*self.state;
         let mut state = lock.lock();
         if state.shutdown {
@@ -145,23 +158,27 @@ impl SaveQueue {
         }
         state.worker_running = true;
         let queue = Arc::clone(&self.state);
-        let events = events.clone();
-        let _ = std::thread::Builder::new()
-            .name("state-save".into())
-            .spawn(move || write_pending_states(queue, events));
+        let sender = events.clone();
+        if let Err(error) = spawn(Box::new(move || write_pending_states(queue, sender))) {
+            state.worker_running = false;
+            state.pending = None;
+            state.completed_generation = state.queued_generation;
+            drop(state);
+            report_save_failure(events, &error.to_string());
+        }
         signal.notify_all();
     }
 
-    /// `_flush_state_saves`: wait (bounded) until every queued snapshot is
-    /// written. `false` means the deadline passed with work outstanding.
+    /// A completed attempt does not imply a durable save. A newer successful
+    /// snapshot also satisfies a waiter for an earlier coalesced generation.
     pub fn flush(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let (lock, signal) = &*self.state;
         let mut state = lock.lock();
+        let target = state.queued_generation;
         loop {
-            let target = state.queued_generation;
-            if state.completed_generation >= target && state.pending.is_none() {
-                return true;
+            if state.completed_generation >= target {
+                return state.saved_generation >= target;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -185,30 +202,42 @@ impl SaveQueue {
     }
 }
 
+fn report_save_failure(events: &super::ControllerEvents, reason: &str) {
+    let message = scrub_text_depth(reason, 0);
+    let _ = events.send(AppEvent::SaveFailed(message.clone()));
+    let _ = events.send(AppEvent::Status {
+        level: "error",
+        message: format!("Профиль не сохранён: {message}"),
+    });
+}
+
 fn write_pending_states(
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     events: super::ControllerEvents,
 ) {
     let (lock, signal) = &*queue;
     loop {
-        let job = {
+        let ((storage, snapshot), generation) = {
             let mut state = lock.lock();
             let Some(job) = state.pending.take() else {
                 state.worker_running = false;
-                state.completed_generation = state.queued_generation;
                 signal.notify_all();
                 return;
             };
-            job
+            (job, state.queued_generation)
         };
-        let (storage, snapshot) = job;
-        if let Err(error) = storage.save(&snapshot) {
-            let message = scrub_text_depth(&error.to_string(), 0);
-            let _ = events.send(AppEvent::SaveFailed(message.clone()));
-            let _ = events.send(AppEvent::Status {
-                level: "error",
-                message: format!("Профиль не сохранён: {message}"),
-            });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            storage.save(&snapshot).map_err(|error| error.to_string())
+        })).unwrap_or_else(|_| Err("Ошибка потока записи профиля".into()));
+        let mut state = lock.lock();
+        state.completed_generation = generation;
+        if result.is_ok() {
+            state.saved_generation = generation;
+        }
+        signal.notify_all();
+        drop(state);
+        if let Err(message) = result {
+            report_save_failure(&events, &message);
         }
     }
 }
@@ -390,11 +419,10 @@ impl AppController {
 
     /// Python `_flush_state_saves`.
     pub(crate) fn flush_state_saves(&mut self, timeout: Duration) {
-        if self.timers.save_deadline.take().is_some() {
-            self.enqueue_state_save();
-        }
+        self.flush_scheduled_save();
+        self.timers.save_deadline = None;
         if !self.save_queue.flush(timeout) {
-            self.log("[state] Timed out waiting for pending state saves");
+            self.log("[state] Final state write failed or timed out");
         }
     }
 
@@ -511,3 +539,29 @@ impl AppController {
 }
 
 use std::path::Path;
+
+#[test]
+fn audit_save_queue_recovers_after_spawn_and_io_failures() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(StateStorage::new(root.path().join("state.json")));
+    let mut hub = super::ControllerEvents::new(4);
+    let mut control = hub.attach_ui();
+    let queue = SaveQueue::default();
+    queue.enqueue_with(&hub, &storage, AppState::default(), |_| {
+        Err(std::io::Error::other("simulated spawn failure"))
+    });
+    assert!(!queue.flush(Duration::ZERO));
+    assert!(!queue.has_pending());
+    assert!(matches!(control.try_recv(), Ok(AppEvent::SaveFailed(_))));
+
+    let file = root.path().join("not-a-directory");
+    std::fs::write(&file, b"sentinel").unwrap();
+    let broken = Arc::new(StateStorage::new(file.join("state.json")));
+    queue.enqueue(&hub, &broken, AppState::default());
+    assert!(!queue.flush(Duration::from_secs(5)));
+    assert_eq!(std::fs::read(&file).unwrap(), b"sentinel");
+
+    queue.enqueue(&hub, &storage, AppState::default());
+    assert!(queue.flush(Duration::from_secs(5)));
+    assert!(root.path().join("state.json").is_file());
+}

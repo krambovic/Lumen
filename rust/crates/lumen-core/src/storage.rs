@@ -261,11 +261,30 @@ impl StateStorage {
         self.state_file.with_file_name(name)
     }
 
-    fn tmp_path(&self) -> PathBuf {
+    fn sidecar(&self, suffix: &str) -> PathBuf {
         let mut name = std::ffi::OsString::from(".");
         name.push(self.state_file.file_name().unwrap_or_default());
-        name.push(".tmp");
+        name.push(suffix);
         self.state_file.with_file_name(name)
+    }
+
+    fn tmp_path(&self) -> PathBuf {
+        self.sidecar(".tmp")
+    }
+
+    fn is_temporary(&self, candidate: &Path) -> bool {
+        candidate == self.tmp_path() || candidate == self.sidecar(".migration.tmp")
+    }
+
+    pub(crate) fn candidates(&self) -> [PathBuf; 6] {
+        [
+            self.state_file.clone(),
+            self.tmp_path(),
+            self.sidecar(".migration.tmp"), // old releases wrote this instead
+            self.backup_path(1),
+            self.backup_path(2),
+            self.backup_path(3),
+        ]
     }
 
     fn serialize_state(state: &AppState) -> Result<String, StateLoadError> {
@@ -317,6 +336,7 @@ impl StateStorage {
         &self,
         raw_text: &str,
         passphrase: &str,
+        temporary: bool,
     ) -> Result<(AppState, bool, StateEncoding), StateLoadError> {
         let raw_text = raw_text.trim();
         if raw_text.is_empty() {
@@ -352,6 +372,13 @@ impl StateStorage {
                 }
             }
         };
+        // A temporary file is not authoritative. Require the shape written by
+        // serialize_state, not just syntactically valid JSON, before restoring it.
+        if temporary && !(payload["settings"].is_object() && payload["nodes"].is_array()) {
+            return Err(StateLoadError::Corrupt(
+                "incomplete temporary profile".into(),
+            ));
+        }
         let state = AppState::from_dict(&payload);
         let before = state_path_values(&state.settings);
         let normalized = normalize_state_paths(state);
@@ -461,7 +488,7 @@ impl StateStorage {
                 complete = false;
                 continue;
             };
-            match self.decode_state_details(&raw, passphrase) {
+            match self.decode_state_details(&raw, passphrase, false) {
                 Ok((state, true, encoding)) => {
                     let content = self.encode_state(&state, encoding, passphrase)?;
                     changes.push((backup, content));
@@ -556,6 +583,9 @@ impl StateStorage {
                 ));
             }
             Self::atomic_write_path(&self.state_file, replacement.as_deref().unwrap_or(raw))?;
+            if self.is_temporary(candidate) {
+                let _ = fs::remove_file(candidate);
+            }
         } else if let Some(content) = replacement {
             self.write_profile(&content)?;
         }
@@ -575,28 +605,21 @@ impl StateStorage {
         let mut inner = self.lock();
         inner.load_state = LoadState::Unloaded;
         let passphrase = inner.passphrase.clone();
-        let candidates = [
-            self.state_file.clone(),
-            self.tmp_path(),
-            self.backup_path(1),
-            self.backup_path(2),
-            self.backup_path(3),
-        ];
-        let existing: Vec<PathBuf> = candidates
-            .iter()
-            .filter(|p| p.is_file())
-            .cloned()
-            .collect();
-        if existing.is_empty() {
-            let state = default_state();
-            inner.encoding = Some(StateEncoding::Plain);
-            inner.load_state = LoadState::Loaded;
-            return Ok(state);
-        }
         let mut errors: Vec<String> = Vec::new();
-        for candidate in &existing {
+        // Inspect fallbacks lazily: a stray or inaccessible temporary file
+        // cannot displace or block a valid primary.
+        for candidate in &self.candidates() {
+            if !candidate.try_exists()? {
+                continue;
+            }
             let raw_text = match fs::read_to_string(candidate) {
                 Ok(t) => t,
+                Err(e)
+                    if candidate == &self.state_file && e.kind() != io::ErrorKind::InvalidData =>
+                {
+                    inner.load_state = LoadState::Error;
+                    return Err(e.into());
+                }
                 Err(e) => {
                     errors.push(format!("{}: {e}", candidate.display()));
                     continue;
@@ -605,6 +628,7 @@ impl StateStorage {
             let (state, paths_migrated, encoding) = match self.decode_state_details(
                 &raw_text,
                 &passphrase,
+                self.is_temporary(candidate),
             ) {
                 Ok(v) => v,
                 Err(StateLoadError::PassphraseRequired) => {
@@ -630,6 +654,12 @@ impl StateStorage {
                 &passphrase,
             )?;
             inner.encoding = Some(encoding);
+            inner.load_state = LoadState::Loaded;
+            return Ok(state);
+        }
+        if errors.is_empty() {
+            let state = default_state();
+            inner.encoding = Some(StateEncoding::Plain);
             inner.load_state = LoadState::Loaded;
             return Ok(state);
         }
@@ -676,14 +706,7 @@ impl StateStorage {
         ensure_dirs(&self.state_file)?;
         let mut inner = self.lock();
         if inner.load_state != LoadState::Loaded {
-            let candidates = [
-                self.state_file.clone(),
-                self.tmp_path(),
-                self.backup_path(1),
-                self.backup_path(2),
-                self.backup_path(3),
-            ];
-            if inner.load_state != LoadState::Unloaded || candidates.iter().any(|p| p.exists()) {
+            if inner.load_state != LoadState::Unloaded || self.has_pending_state() {
                 return Err(StateLoadError::Corrupt(
                     "Профиль не загружен: запись заблокирована".into(),
                 ));
@@ -730,14 +753,9 @@ impl StateStorage {
     }
 
     pub fn has_pending_state(&self) -> bool {
-        let candidates = [
-            self.state_file.clone(),
-            self.tmp_path(),
-            self.backup_path(1),
-            self.backup_path(2),
-            self.backup_path(3),
-        ];
-        candidates.iter().any(|p| p.exists())
+        self.candidates()
+            .iter()
+            .any(|path| path.try_exists().unwrap_or(true))
     }
 }
 
@@ -866,6 +884,47 @@ mod snapshot_tests {
         ] {
             assert!(is_passphrase_encrypted(&fs::read_to_string(file).unwrap()));
         }
+    }
+
+    #[test]
+    fn first_write_recovers_after_interrupted_rename_and_reads_legacy_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StateStorage::new(temp.path().join("test.enc"));
+        let raw = StateStorage::serialize_state(&snapshot("first")).unwrap();
+        fs::create_dir(&store.state_file).unwrap(); // prevent final rename
+        assert!(store.write_profile(&raw).is_err());
+        assert_eq!(fs::read_to_string(store.tmp_path()).unwrap(), raw);
+        fs::remove_dir(&store.state_file).unwrap();
+        assert!(store.has_pending_state());
+        assert_eq!(store.load().unwrap().manual_groups, ["first"]);
+        assert!(!store.tmp_path().exists());
+        let interrupted = StateStorage::new(temp.path().join("legacy.enc"));
+        fs::write(interrupted.sidecar(".migration.tmp"), &raw).unwrap();
+        assert!(interrupted.has_pending_state());
+        assert!(interrupted.save(&snapshot("new")).is_err());
+        assert_eq!(interrupted.load().unwrap().manual_groups, ["first"]);
+        assert!(interrupted.state_file.is_file());
+    }
+
+    #[test]
+    fn valid_primary_wins_and_unrelated_temporary_json_is_not_a_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StateStorage::new(temp.path().join("test.enc"));
+        let write = |path, label| {
+            fs::write(
+                path,
+                StateStorage::serialize_state(&snapshot(label)).unwrap(),
+            )
+            .unwrap()
+        };
+        write(store.state_file.clone(), "primary");
+        write(store.tmp_path(), "stale");
+        fs::create_dir(store.sidecar(".migration.tmp")).unwrap();
+        assert_eq!(store.load().unwrap().manual_groups, ["primary"]);
+        let fallback = StateStorage::new(temp.path().join("other.enc"));
+        fs::write(fallback.tmp_path(), "{}").unwrap();
+        write(fallback.backup_path(1), "backup");
+        assert_eq!(fallback.load().unwrap().manual_groups, ["backup"]);
     }
 
 }
