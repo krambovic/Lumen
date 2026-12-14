@@ -112,6 +112,21 @@ fn same_path(a: &Path, b: &Path) -> bool {
         == b.to_string_lossy().to_lowercase().replace('/', "\\")
 }
 
+/// Canonicalize the parent even for a not-yet-created backup or staging file.
+fn resolved_file(path: &Path) -> io::Result<PathBuf> {
+    if path.try_exists()? {
+        return fs::canonicalize(path);
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("expected a file name"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
 fn ensure_dirs(state_file: &Path) -> io::Result<()> {
     if let Some(parent) = state_file.parent() {
         fs::create_dir_all(parent)?;
@@ -723,15 +738,32 @@ impl StateStorage {
     }
 
     pub fn export_backup(&self, path: &Path, passphrase: &str) -> Result<(), StateLoadError> {
-        let state = self.load()?;
-        let payload = Self::serialize_state(&state)?;
-        let content = if passphrase.is_empty() {
-            payload
+        self.export_snapshot(&self.load()?, path, passphrase)
+    }
+
+    /// Export the caller's consistent snapshot, including edits not yet on disk.
+    pub fn export_snapshot(
+        &self,
+        state: &AppState,
+        path: &Path,
+        passphrase: &str,
+    ) -> Result<(), StateLoadError> {
+        let destination = resolved_file(path)?;
+        for live in self.candidates() {
+            if same_path(&resolved_file(&live)?, &destination) {
+                return Err(StateLoadError::Corrupt(
+                    "Выберите отдельный файл для экспорта".into(),
+                ));
+            }
+        }
+        let encoding = if passphrase.is_empty() {
+            StateEncoding::Plain
         } else {
-            encrypt_with_passphrase(payload.as_bytes(), passphrase)
-                .map_err(|e| StateLoadError::Corrupt(e.to_string()))?
+            StateEncoding::Passphrase
         };
-        fs::write(path, content).map_err(|e| StateLoadError::Corrupt(e.to_string()))
+        let content = self.encode_state(state, encoding, passphrase)?;
+        Self::atomic_write_path(path, &content)?;
+        Ok(())
     }
 
     pub fn import_backup(&self, path: &Path, passphrase: &str) -> Result<AppState, StateLoadError> {
@@ -745,7 +777,8 @@ impl StateStorage {
             }
             let decrypted = decrypt_with_passphrase(&raw, passphrase)
                 .map_err(|_| StateLoadError::WrongPassphrase)?;
-            serde_json::from_slice(&decrypted).map_err(|e| StateLoadError::Corrupt(e.to_string()))?
+            serde_json::from_slice(&decrypted)
+                .map_err(|e| StateLoadError::Corrupt(e.to_string()))?
         } else {
             serde_json::from_str(&raw).map_err(|e| StateLoadError::Corrupt(e.to_string()))?
         };
@@ -927,4 +960,48 @@ mod snapshot_tests {
         assert_eq!(fallback.load().unwrap().manual_groups, ["backup"]);
     }
 
+    #[test]
+    fn export_uses_supplied_snapshot_password_and_atomic_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StateStorage::new(temp.path().join("test.enc"));
+        let path = temp.path().join("export.enc");
+        fs::write(&store.state_file, "untouched").unwrap();
+        fs::write(&path, "old export").unwrap();
+        let error = StateStorage::stage_and_replace(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("simulated write failure"))
+        });
+        assert!(error.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old export");
+        store
+            .export_snapshot(&snapshot("synthetic-profile"), &path, "fixture")
+            .unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(is_passphrase_encrypted(&raw));
+        assert!(!raw.contains("synthetic-profile"));
+        assert!(matches!(
+            store.import_backup(&path, "wrong"),
+            Err(StateLoadError::WrongPassphrase)
+        ));
+        assert_eq!(
+            store.import_backup(&path, "fixture").unwrap().manual_groups,
+            ["synthetic-profile"]
+        );
+        assert_eq!(fs::read_to_string(&store.state_file).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn export_cannot_replace_profile_or_private_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StateStorage::new(temp.path().join("test.enc"));
+        let folder = temp.path().join("nested");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&store.state_file, "preserve").unwrap();
+        for candidate in store.candidates() {
+            let alias = folder.join("..").join(candidate.file_name().unwrap());
+            assert!(store.export_snapshot(&snapshot("new"), &alias, "").is_err());
+        }
+        assert_eq!(fs::read_to_string(&store.state_file).unwrap(), "preserve");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
 }

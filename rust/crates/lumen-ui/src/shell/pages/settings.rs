@@ -108,6 +108,7 @@ pub(super) struct SettingsPage {
     color: Option<(ColorPicker, bool)>,
     password: String,
     file_error: Option<String>,
+    backup: Option<BackupDialog>,
 }
 
 /// `tabExit` (70/90 ms, InCubic) followed by `tabEnter` (120 ms OutCubic and
@@ -285,6 +286,7 @@ impl SettingsPage {
                     _ => page.shell.open_configs_requested = self.data(ui, theme, bridge, compact),
                 }
             });
+        self.backup_dialog(page.ctx, theme, bridge);
         if self.reset {
             self.reset_dialog(page.ctx, theme, bridge);
         }
@@ -1206,10 +1208,8 @@ impl SettingsPage {
                         self.file_error = pick(
                             &tr("Импорт резервной копии", &[]),
                             &filter,
-                            |path| bridge.import_backup(&path, ""),
+                            |path| self.backup = Some(BackupDialog::new(path, true)),
                         );
-                        self.subscription = None;
-                        self.dns = None;
                     }
                     if ghost_glyph(ui, theme, "\u{e74e}", "Экспорт") {
                         self.file_error = file_result(
@@ -1217,7 +1217,7 @@ impl SettingsPage {
                                 &tr("Сохранить резервную копию", &[]),
                                 "lumen-backup.json",
                             ),
-                            |path| bridge.export_backup(&path, ""),
+                            |path| self.backup = Some(BackupDialog::new(path, false)),
                         );
                     }
                 },
@@ -1336,6 +1336,52 @@ impl SettingsPage {
         configs
     }
 
+    fn backup_dialog(&mut self, ctx: &Context, theme: &Theme, bridge: &mut AppBridge) {
+        use crate::shell::fluent_dialog::{DialogAction, FluentDialog};
+        let Some(dialog) = self.backup.as_mut() else { return };
+        let importing = dialog.importing;
+        let label = if importing { "Импортировать" } else { "Экспортировать" };
+        let action = FluentDialog::new("profile-backup", tr("Резервная копия", &[]), 490.0)
+            .ok(tr(label, &[]))
+            .ok_enabled(dialog.ready())
+            .show(ctx, theme, |ui| {
+                ui.label(dialog.path.file_name().unwrap_or_default().to_string_lossy().as_ref());
+                if importing {
+                    ui.label("Текущий профиль будет заменён. Введите пароль копии или оставьте поле пустым для открытого файла.");
+                } else {
+                    ui.label("Задайте отдельный пароль для резервной копии. Он понадобится для импорта.");
+                    if ui.checkbox(&mut dialog.plain, "Экспортировать без шифрования").changed() {
+                        dialog.password.clear();
+                        dialog.confirm.clear();
+                    }
+                }
+                if dialog.plain {
+                    ui.colored_label(theme.danger,
+                        "В файле будут видны серверы, ссылки подписок и сохранённые пароли. Храните его в защищённом месте.");
+                } else {
+                    ui.add(TextEdit::singleline(&mut dialog.password).password(true).hint_text("Пароль копии"));
+                    if !importing {
+                        ui.add(TextEdit::singleline(&mut dialog.confirm).password(true).hint_text("Повторите пароль"));
+                        if !dialog.confirm.is_empty() && dialog.password != dialog.confirm {
+                            ui.colored_label(theme.danger, "Пароли не совпадают");
+                        }
+                    }
+                }
+            });
+        if action == DialogAction::Accept && dialog.ready() {
+            if importing {
+                bridge.import_backup(&dialog.path, &dialog.password);
+                self.subscription = None;
+                self.dns = None;
+            } else {
+                bridge.export_backup(&dialog.path, if dialog.plain { "" } else { &dialog.password });
+            }
+            self.backup = None;
+        } else if action == DialogAction::Reject {
+            self.backup = None;
+        }
+    }
+
     fn reset_dialog(&mut self, ctx: &Context, theme: &Theme, bridge: &mut AppBridge) {
         use crate::shell::fluent_dialog::{DialogAction, FluentDialog, body_text};
         // resetSettingsDialog: FluentDialog, 480 px.
@@ -1360,6 +1406,24 @@ impl SettingsPage {
     }
 
     // __CHUNK3__
+}
+
+struct BackupDialog {
+    path: std::path::PathBuf,
+    importing: bool,
+    plain: bool,
+    password: String,
+    confirm: String,
+}
+
+impl BackupDialog {
+    fn new(path: std::path::PathBuf, importing: bool) -> Self {
+        Self { path, importing, plain: false, password: String::new(), confirm: String::new() }
+    }
+
+    fn ready(&self) -> bool {
+        self.importing || self.plain || (!self.password.is_empty() && self.password == self.confirm)
+    }
 }
 
 fn network(ui: &mut Ui, theme: &Theme, bridge: &mut AppBridge, s: &AppSettings, compact: bool) {
@@ -2821,6 +2885,20 @@ fn file_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_export_requires_matching_passwords_or_explicit_plain_consent() {
+        let mut dialog = BackupDialog::new("sample.json".into(), false);
+        assert!(!dialog.ready());
+        dialog.password = "synthetic".into();
+        assert!(!dialog.ready());
+        dialog.confirm = dialog.password.clone();
+        assert!(dialog.ready());
+        dialog.confirm.clear();
+        dialog.plain = true;
+        assert!(dialog.ready());
+        assert!(BackupDialog::new("sample.json".into(), true).ready());
+    }
 
     fn frames(transition: &mut TabTransition, displayed: &mut usize, tab: usize, from: f64, to: f64) -> (f32, f32) {
         let mut last = (1.0, 0.0);

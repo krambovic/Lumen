@@ -67,6 +67,21 @@ fn audit_old_timeout_or_completion_cannot_consume_the_new_wait() {
 }
 
 #[test]
+fn audit_export_uses_unsaved_snapshot_without_mutating_the_profile() {
+    let (mut c, root) = test_controller();
+    c.load_state = LoadState::Loaded;
+    c.state.manual_groups = vec!["saved".into()];
+    c.storage.save(&c.state).unwrap();
+    c.state.manual_groups = vec!["new".into()];
+    c.schedule_save();
+    let backup = root.path().join("backup.enc");
+    c.export_backup(&backup, "fixture-password");
+    assert!(c.storage.import_backup(&backup, "").is_err());
+    assert_eq!(c.storage.import_backup(&backup, "fixture-password").unwrap().manual_groups, c.state.manual_groups);
+    assert_eq!(c.storage.load().unwrap().manual_groups, vec!["saved"]);
+}
+
+#[test]
 fn finished_transition_clears_the_auto_switch_flag() {
     let (mut controller, _root) = test_controller();
     controller.runtime.auto_switch_transitioning = true;

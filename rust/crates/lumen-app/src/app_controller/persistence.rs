@@ -502,7 +502,7 @@ impl AppController {
             self.emit_status("warning", "Сначала откройте зашифрованный профиль");
             return;
         }
-        match self.storage.export_backup(path, passphrase) {
+        match self.storage.export_snapshot(&self.state, path, passphrase) {
             Ok(_) => self.emit_status("success", "Резервная копия сохранена"),
             Err(error) => self.emit_status(
                 "error",
