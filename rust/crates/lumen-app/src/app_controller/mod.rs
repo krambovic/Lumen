@@ -709,6 +709,7 @@ impl AppController {
         while let Ok(event) = self.internal.1.try_recv() {
             self.handle_internal(event).await;
         }
+        self.reap_diagnostics_exports();
         self.poll_workers();
         self.poll_updates();
         self.poll_subscriptions();
@@ -2127,6 +2128,7 @@ impl ShutdownController for AppController {
     }
 
     fn pending_background_workers(&mut self) -> Vec<&'static str> {
+        self.reap_diagnostics_exports();
         let mut pending = Vec::new();
         if self.workers.has_pending_workers() {
             pending.push("measurement worker");
@@ -2225,7 +2227,14 @@ impl AppController {
         self.log("[app] AppController shutting down...");
         self.timers.startup_sync = None;
         self.timers.core_log_flush = None;
+        // Transition execution is synchronous on this owner. An active flag
+        // here can only refer to queued or waiting work that we now cancel.
         self.timers.transition = None;
+        self.zapret_waits.pre_connect = None;
+        self.transitions.active = false;
+        self.flush_scheduled_save();
+        let reserve = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
+        let worker_deadline = deadline - reserve;
         self.transitions.pending = false;
         self.transitions.scheduled = false;
         self.runtime.desired_connected = false;
@@ -2254,14 +2263,12 @@ impl AppController {
             mark = now;
         };
         if !self.system_shutdown {
-            self.background_tasks.join_until(deadline);
+            self.background_tasks.join_until(worker_deadline);
             lap("background", &mut phases);
-            self.join_transition_worker(deadline);
-            lap("transition", &mut phases);
         }
-        crate::runtime_services::shutdown(self, Some(deadline)).await;
+        crate::runtime_services::shutdown(self, Some(worker_deadline)).await;
         lap("runtime", &mut phases);
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now()) / 2;
         if !self.traffic_history.close(remaining) {
             self.log(&format!(
                 "[history] final write pending or failed: {}",
@@ -2269,7 +2276,7 @@ impl AppController {
             ));
         }
         lap("history", &mut phases);
-        self.flush_state_saves(remaining);
+        self.flush_state_saves(deadline.saturating_duration_since(Instant::now()));
         self.save_queue.shutdown();
         lap("state", &mut phases);
         self.zapret_dns.sender.take();
@@ -2305,6 +2312,7 @@ impl AppController {
 
     /// Python `has_pending_shutdown_work`.
     pub fn has_pending_shutdown_work(&mut self) -> bool {
+        self.reap_diagnostics_exports();
         self.save_queue.has_pending()
             || self.background_tasks.has_pending()
             || self.transitions.active
@@ -2314,17 +2322,6 @@ impl AppController {
             || !self.diagnostics_exports.is_empty()
     }
 
-    /// Python `_join_transition_worker` (the worker is the owner task).
-    pub(crate) fn join_transition_worker(&mut self, deadline: Instant) {
-        while self.transitions.active {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.log("[app] Transition worker did not stop before shutdown timeout");
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10).min(remaining));
-        }
-    }
 }
 
 // ── timer processing and completion wiring ──────────────────────────────────
