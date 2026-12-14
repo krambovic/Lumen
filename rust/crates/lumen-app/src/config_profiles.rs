@@ -149,7 +149,8 @@ pub(crate) fn default_template_text(
 
 pub fn validate_json_text(text: &str) -> (bool, String) {
     match serde_json::from_str::<Value>(text) {
-        Ok(_) => (true, "JSON корректен.".into()),
+        Ok(Value::Object(_)) => (true, "JSON корректен.".into()),
+        Ok(_) => (false, "В корне конфигурации нужен JSON-объект.".into()),
         Err(error) => (false, format_json_error_message(text, &error)),
     }
 }

@@ -157,6 +157,7 @@ fn validates_before_writing_and_builds_runtime_from_active_profile() -> Result<(
     fixture.connected = true;
     let invalid = fixture.call(|service, session| service.apply_xray_config_text(session, "{"))?;
     assert!(invalid.path.is_none());
+    assert_eq!(invalid.status_level(), "error");
     assert!(invalid.message.starts_with("Ошибка синтаксиса JSON:"));
     assert!(fixture.events.is_empty());
     let applied = fixture.call(|service, session| {

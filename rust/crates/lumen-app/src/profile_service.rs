@@ -76,11 +76,28 @@ impl ProfileSession<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditOutcome {
+    Rejected,
+    Saved,
+    Applying,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileEditResult {
-    /// A file was written when this is Some.
+    pub outcome: EditOutcome,
     pub path: Option<PathBuf>,
     pub message: String,
+}
+
+impl ProfileEditResult {
+    pub fn status_level(&self) -> &'static str {
+        match (self.outcome, &self.path) {
+            (EditOutcome::Rejected, _) | (_, None) => "error",
+            (EditOutcome::Applying, _) => "info",
+            (EditOutcome::Saved, _) => "success",
+        }
+    }
 }
 
 pub struct ProfileService {
@@ -391,6 +408,7 @@ impl ProfileService {
     ) -> Result<ProfileEditResult> {
         let Some(template) = self.get_active_template_path(&session.state.settings, engine) else {
             return Ok(ProfileEditResult {
+                outcome: EditOutcome::Rejected,
                 path: None,
                 message: format!(
                     "Для текущего {} конфига не привязан template.",
@@ -403,6 +421,7 @@ impl ProfileService {
         write_profile_text(&active, &text)?;
         self.cache_text(engine, &active, &text);
         Ok(ProfileEditResult {
+            outcome: EditOutcome::Saved,
             path: Some(active),
             message: format!(
                 "Активная копия сброшена к шаблону: {}",
@@ -420,8 +439,11 @@ impl ProfileService {
         previous_text: Option<&str>,
         force_route_final: bool,
     ) -> Result<PathBuf> {
-        let resolved = self.ensure_active_config(session, engine, path, false)?;
+        let (valid, reason) = validate_json_text(text);
+        ensure!(valid, "{reason}");
+        let resolved = self.resolve_selected(&session.state.settings, engine, Location::Config, path)?;
         write_profile_text(&resolved, text)?;
+        self.set_active(session, engine, Location::Config, &resolved, true)?;
         self.cache_text(engine, &resolved, text);
         if engine == ProfileEngine::Singbox
             && sync_singbox_routing_from_config(
@@ -464,6 +486,7 @@ impl ProfileService {
         let (valid, message) = validate_json_text(text);
         if !valid {
             return Ok(ProfileEditResult {
+                outcome: EditOutcome::Rejected,
                 path: None,
                 message,
             });
@@ -486,6 +509,7 @@ impl ProfileService {
             format!("Конфиг сохранён. Он будет использован при следующем запуске {engine_name}.")
         };
         Ok(ProfileEditResult {
+            outcome: if apply { EditOutcome::Applying } else { EditOutcome::Saved },
             path: Some(path),
             message,
         })

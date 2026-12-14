@@ -83,6 +83,13 @@ impl Editor {
         }
     }
 
+    fn applied(&mut self, state: &Value) {
+        self.status(state);
+        if self.level != "error" && state["written"].as_bool() == Some(true) {
+            self.saved_text.clone_from(&self.text);
+        }
+    }
+
     fn error_line(&self) -> Option<usize> {
         static LINE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)(?:строк[аеи]|\bline)\s*:?\s*(\d+)").unwrap());
@@ -582,10 +589,7 @@ fn editor_toolbar(
     }
     if apply {
         let status = bridge.apply_config(core, &editor.text, &editor.saved_text);
-        editor.status(&status);
-        if editor.level != "error" {
-            editor.saved_text.clone_from(&editor.text);
-        }
+        editor.applied(&status);
     }
 }
 
@@ -750,6 +754,19 @@ fn format_json(text: &str) -> serde_json::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applying_invalid_json_never_marks_it_saved_in_any_language() {
+        let mut editor = Editor::load(&serde_json::json!({"text":"{}"}));
+        editor.text = "{broken".into();
+        for message in ["Ошибка", "Invalid", "Применяю"] {
+            editor.applied(&serde_json::json!({"statusMessage":message, "statusLevel":"error", "written":false}));
+            assert_eq!(editor.saved_text, "{}");
+            assert!(editor.dirty());
+        }
+        editor.applied(&serde_json::json!({"statusLevel":"success"}));
+        assert!(editor.dirty());
+    }
 
     #[test]
     fn failed_save_keeps_previous_text_for_dirty_check_and_retry() {

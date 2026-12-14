@@ -4830,11 +4830,7 @@ impl AppBridge {
         };
         match applied {
             Ok(result) => {
-                let level = if result.message.contains("Применяю") {
-                    "info"
-                } else {
-                    "success"
-                };
+                let level = result.status_level();
                 let first_line = result
                     .message
                     .lines()
@@ -4844,6 +4840,7 @@ impl AppBridge {
                 self.notify(level, &self.localize(&first_line));
                 json!({
                     "statusLevel": level,
+                    "written": result.path.is_some() && level != "error",
                     "statusMessage": self.localize(&result.message),
                     "fileLabel": result
                         .path
