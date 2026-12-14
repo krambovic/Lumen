@@ -266,40 +266,35 @@ impl ProfileService {
         }
     }
 
-    fn sync_template(
-        &mut self,
-        session: &mut ProfileSession<'_>,
-        engine: ProfileEngine,
-        active: &Path,
-        template: Option<&Path>,
-    ) -> Result<bool> {
-        let Some(template) = template else {
-            return Ok(false);
-        };
-        let modified = |path: &Path| fs::metadata(path).and_then(|metadata| metadata.modified());
-        let (Ok(template_time), Ok(active_time)) = (modified(template), modified(active)) else {
-            return Ok(false);
-        };
-        if template_time <= active_time {
-            return Ok(false);
+    /// Called only after explicit confirmation. A newer template is not
+    /// evidence that the active copy is safe to overwrite.
+    fn replace_from_template(active: &Path, text: &str) -> Result<()> {
+        let (valid, reason) = validate_json_text(text);
+        ensure!(valid, "{reason}");
+        if active.try_exists()? {
+            let previous = fs::read(active)?;
+            if read_profile_text(active)? == text {
+                return Ok(());
+            }
+            // Never replace a previous backup (or follow a backup symlink).
+            let mut backup = active.as_os_str().to_os_string();
+            backup.push(".bak");
+            let mut backup = PathBuf::from(backup);
+            if backup.try_exists()? {
+                ensure!(backup.is_file(), "Путь резервной копии занят каталогом");
+                backup.set_extension(format!("{}.bak", uuid::Uuid::new_v4()));
+            }
+            let mut staged = tempfile::NamedTempFile::new_in(
+                active.parent().context("missing profile directory")?,
+            )?;
+            std::io::Write::write_all(&mut staged, &previous)?;
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(&backup)?;
+            ensure!(fs::read(&backup)? == previous, "Не удалось проверить резервную копию");
+            ensure!(fs::read(active)? == previous, "Конфиг изменился во время копирования");
         }
-        let template_text = read_profile_text(template)?;
-        let active_text = read_profile_text(active)?;
-        if template_text == active_text {
-            return Ok(false);
-        }
-        let mut backup_name = active
-            .file_name()
-            .context("missing profile name")?
-            .to_os_string();
-        backup_name.push(".bak");
-        let _ = write_profile_text(&active.with_file_name(backup_name), &active_text);
-        write_profile_text(active, &template_text)?;
-        self.cache_text(engine, active, &template_text);
-        if session.connection_requested() {
-            session.request_transition(format!("{} template synced", engine.key()));
-        }
-        Ok(true)
+        write_profile_text(active, text)?;
+        Ok(())
     }
 
     pub fn ensure_active_config(
@@ -307,29 +302,27 @@ impl ProfileService {
         session: &mut ProfileSession<'_>,
         engine: ProfileEngine,
         path: Option<&Path>,
-        sync_template: bool,
+        _sync_template: bool,
     ) -> Result<PathBuf> {
         let resolved =
             self.resolve_selected(&session.state.settings, engine, Location::Config, path)?;
-        let mut template = self.get_active_template_path(&session.state.settings, engine);
-        if template.is_none() && path.is_some() {
-            template = self.matching_template(engine, &resolved)?;
-        }
-        let default = default_template_text(
-            &self.directory(engine, Location::Template),
-            engine.default_name(),
-            engine.directory(),
-        )?;
-        fs::create_dir_all(resolved.parent().context("missing profile directory")?)?;
         if !resolved.try_exists()? {
-            if let Some(template) = &template {
-                write_profile_text(&resolved, &read_profile_text(template)?)?;
-                self.set_active(session, engine, Location::Template, template, false)?;
+            let template = if path.is_some() {
+                self.matching_template(engine, &resolved)?
             } else {
+                self.get_active_template_path(&session.state.settings, engine)
+            };
+            if let Some(template) = template {
+                write_profile_text(&resolved, &read_profile_text(&template)?)?;
+                self.set_active(session, engine, Location::Template, &template, false)?;
+            } else {
+                let default = default_template_text(
+                    &self.directory(engine, Location::Template),
+                    engine.default_name(),
+                    engine.directory(),
+                )?;
                 write_profile_text(&resolved, &default)?;
             }
-        } else if sync_template {
-            self.sync_template(session, engine, &resolved, template.as_deref())?;
         }
         self.set_active(session, engine, Location::Config, &resolved, true)?;
         Ok(resolved)
@@ -363,12 +356,20 @@ impl ProfileService {
             "Файл не найден: {}",
             file_name(&resolved)
         );
-        self.set_active(session, engine, Location::Config, &resolved, true)?;
-        let template = self
-            .matching_template(engine, &resolved)?
-            .or_else(|| self.get_active_template_path(&session.state.settings, engine));
-        self.sync_template(session, engine, &resolved, template.as_deref())?;
+        // Read first. Failed selection must not alter either active path.
         let text = read_profile_text(&resolved)?;
+        let matching = self.matching_template(engine, &resolved)?;
+        if let Some(template) = matching {
+            self.set_active(session, engine, Location::Template, &template, true)?;
+        } else {
+            let field = Location::Template.reference(&mut session.state.settings, engine);
+            if !field.is_empty() {
+                field.clear();
+                (session.emit)(ProfileEvent::SettingsChanged);
+                (session.emit)(ProfileEvent::SaveRequested);
+            }
+        }
+        self.set_active(session, engine, Location::Config, &resolved, true)?;
         self.cache_text(engine, &resolved, &text);
         Ok((resolved, text))
     }
@@ -394,7 +395,7 @@ impl ProfileService {
         let relative = template.strip_prefix(&template_root)?;
         let active = self.resolve(engine, Location::Config, Some(relative))?;
         let text = read_profile_text(&template)?;
-        write_profile_text(&active, &text)?;
+        Self::replace_from_template(&active, &text)?;
         self.set_active(session, engine, Location::Template, &template, true)?;
         self.set_active(session, engine, Location::Config, &active, true)?;
         self.cache_text(engine, &active, &text);
@@ -416,9 +417,9 @@ impl ProfileService {
                 ),
             });
         };
-        let active = self.ensure_active_config(session, engine, None, true)?;
+        let active = self.get_active_config_path(&session.state.settings, engine)?;
         let text = read_profile_text(&template)?;
-        write_profile_text(&active, &text)?;
+        Self::replace_from_template(&active, &text)?;
         self.cache_text(engine, &active, &text);
         Ok(ProfileEditResult {
             outcome: EditOutcome::Saved,

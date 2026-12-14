@@ -141,7 +141,7 @@ impl ConfigsPage {
             self.editors[self.core].get_or_insert_with(|| Editor::load(&bridge.load_config(core)));
         let replacement = sources(ui, theme, editor, bridge, core);
         if let Some(action) = replacement {
-            if editor.dirty() {
+            if editor.dirty() || !matches!(&action, Replace::Config(_)) {
                 self.pending = Some(action);
             } else {
                 replace(editor, action, core, name, bridge);
@@ -173,7 +173,8 @@ impl ConfigsPage {
         if self.pending.is_some() {
             // confirmOverlay: min(420, w - 80) card, 20 px margins, spacing 16,
             // a 50% black backdrop that swallows clicks; only the buttons close it.
-            let width = 420.0_f32.min(page.ctx.content_rect().width() - 80.0);
+            let template = !matches!(self.pending.as_ref(), Some(Replace::Config(_)));
+            let width = 460.0_f32.min(page.ctx.content_rect().width() - 80.0);
             let ((cancel, discard), _) = crate::shell::fluent_dialog::custom(
                 page.ctx,
                 theme,
@@ -185,11 +186,16 @@ impl ConfigsPage {
                 |ui, _| {
                     use crate::shell::fluent_dialog::body_text;
                     use crate::shell::widgets::{ButtonKind, FluentButton};
-                    body_text(ui, &tr("Несохранённые изменения", &[]), semibold(theme.font_strong as f32), theme.text);
+                    let title = if template { "Заменить конфигурацию?" } else { "Несохранённые изменения" };
+                    body_text(ui, &tr(title, &[]), semibold(theme.font_strong as f32), theme.text);
                     ui.add_space(16.0);
                     body_text(
                         ui,
-                        &tr("В текущем редакторе есть несохранённые изменения. Отменить их и продолжить?", &[]),
+                        &tr(if template {
+                            "Текущие правки будут отброшены. Если файл конфигурации отличается от шаблона, перед заменой рядом сохранится копия .bak."
+                        } else {
+                            "В текущем редакторе есть несохранённые изменения. Отменить их и продолжить?"
+                        }, &[]),
                         egui::FontId::proportional(theme.font_normal as f32),
                         theme.text_muted,
                     );
@@ -202,7 +208,8 @@ impl ConfigsPage {
                         egui::UiBuilder::new().max_rect(row).layout(egui::Layout::right_to_left(egui::Align::Center)),
                     );
                     bar.spacing_mut().item_spacing.x = 8.0;
-                    let discard = FluentButton::new(ButtonKind::Danger, "", &tr("Отменить изменения", &[]))
+                    let action = if template { "Заменить" } else { "Отменить изменения" };
+                    let discard = FluentButton::new(ButtonKind::Danger, "", &tr(action, &[]))
                         .show(&mut bar, theme)
                         .clicked();
                     let cancel = FluentButton::new(ButtonKind::Ghost, "", &tr("Отмена", &[])).show(&mut bar, theme).clicked();

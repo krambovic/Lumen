@@ -89,7 +89,7 @@ fn imports_named_template_over_stale_copy_and_resets_edits() -> Result<()> {
 }
 
 #[test]
-fn syncs_a_newer_template_with_a_backup_and_reconnect_event() -> Result<()> {
+fn newer_template_never_replaces_a_user_copy_on_read() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let template = fixture.put(
         "templates/sing-box/default.json",
@@ -104,16 +104,10 @@ fn syncs_a_newer_template_with_a_backup_and_reconnect_event() -> Result<()> {
     fixture.connected = true;
     let document =
         fixture.call(|service, session| service.get_singbox_document_state(session).cloned())?;
-    assert!(document.has_proxy_outbound);
-    assert_eq!(document.text, fs::read_to_string(template)?);
-    assert_eq!(
-        fs::read_to_string(config.with_extension("json.bak"))?,
-        "{\"old\":true}"
-    );
-    assert!(fixture.desired);
-    assert!(fixture.events.contains(&ProfileEvent::TransitionRequested(
-        "singbox template synced".into()
-    )));
+    assert_eq!(document.text, fs::read_to_string(&config)?);
+    assert!(!config.with_extension("json.bak").exists());
+    assert!(!fixture.desired);
+    assert!(!fixture.events.iter().any(|e| matches!(e, ProfileEvent::TransitionRequested(_))));
     Ok(())
 }
 
@@ -198,7 +192,7 @@ fn rejects_absolute_paths_outside_the_profile_directory() -> Result<()> {
 }
 
 #[test]
-fn loading_a_named_config_prefers_its_matching_template() -> Result<()> {
+fn loading_a_named_config_binds_but_does_not_apply_its_matching_template() -> Result<()> {
     let mut fixture = Fixture::new()?;
     fixture.state.settings.xray_template_file = "default.json".into();
     let config = fixture.put("configs/xray/custom.json", r#"{"old":true}"#)?;
@@ -213,8 +207,38 @@ fn loading_a_named_config_prefers_its_matching_template() -> Result<()> {
         service.load_config_text(session, ProfileEngine::Xray, Path::new("custom"))
     })?;
     assert_eq!(path, config.canonicalize()?);
-    assert_eq!(text, expected);
+    assert_eq!(text, r#"{"old":true}"#);
     assert_eq!(fixture.state.settings.xray_config_file, "custom.json");
-    assert_eq!(fixture.state.settings.xray_template_file, "default.json");
+    assert_eq!(fixture.state.settings.xray_template_file, "custom.json");
+    Ok(())
+}
+
+#[test]
+fn editor_rejects_non_objects_and_keeps_original_on_backup_failure() -> Result<()> {
+    for engine in [ProfileEngine::Xray, ProfileEngine::Singbox] {
+        let mut fixture = Fixture::new()?;
+        let path = fixture.put(&format!("configs/{}/default.json", engine.directory()), r#"{"edited":true}"#)?;
+        for invalid in ["{", "[]", "false", "null"] {
+            let rejected = fixture.call(|service, session| service.apply_config_text(session, engine, invalid, None))?;
+            assert_eq!(rejected.status_level(), "error");
+            assert!(rejected.path.is_none());
+        }
+        fs::create_dir(path.with_extension("json.bak"))?;
+        assert!(fixture.call(|s, session| s.reset_active_config_to_template(session, engine)).is_err());
+        assert_eq!(fs::read_to_string(&path)?, r#"{"edited":true}"#);
+        assert!(fixture.events.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn existing_config_needs_no_default_and_failed_read_keeps_the_selection() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let custom = fixture.put("configs/xray/edited.json", "{}")?;
+    fs::remove_file(fixture.root.path().join("templates/xray/default.json"))?;
+    fixture.call(|s, session| s.load_config_text(session, ProfileEngine::Xray, &custom))?;
+    assert_eq!(fixture.call(|s, session| s.load_active_config_text(session, ProfileEngine::Xray))?.1, "{}");
+    assert!(fixture.call(|s, session| s.load_config_text(session, ProfileEngine::Xray, Path::new("missing"))).is_err());
+    assert_eq!(fixture.state.settings.xray_config_file, "edited.json");
     Ok(())
 }
