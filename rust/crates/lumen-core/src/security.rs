@@ -2,10 +2,11 @@
 //! The `XFENC1` passphrase format is a Fernet token (AES-128-CBC + HMAC-SHA256)
 //! with a PBKDF2-HMAC-SHA256-derived key, matching the Python client exactly.
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use base64::Engine;
-use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
+use rand::RngCore;
 use sha2::Sha256;
 
 pub const ENCRYPTED_PREFIX: &str = "XFENC1";
@@ -23,7 +24,10 @@ fn pbkdf2_sha256(passphrase: &str, salt: &[u8], iterations: u32, out_len: usize)
     out
 }
 
-pub fn create_password_hash(password: &str, salt: Option<&[u8]>) -> anyhow::Result<(String, String)> {
+pub fn create_password_hash(
+    password: &str,
+    salt: Option<&[u8]>,
+) -> anyhow::Result<(String, String)> {
     let owned_salt;
     let salt: &[u8] = match salt {
         Some(s) => s,
@@ -33,10 +37,7 @@ pub fn create_password_hash(password: &str, salt: Option<&[u8]>) -> anyhow::Resu
         }
     };
     let digest = pbkdf2_sha256(password, salt, PASSWORD_PBKDF2_ITERATIONS, 32);
-    Ok((
-        STANDARD.encode(&digest),
-        STANDARD.encode(salt),
-    ))
+    Ok((STANDARD.encode(&digest), STANDARD.encode(salt)))
 }
 
 pub fn verify_password(password: &str, expected_hash: &str, salt_b64: &str) -> bool {
@@ -79,7 +80,7 @@ fn fernet_encrypt(key: &[u8; 32], plaintext: &[u8]) -> anyhow::Result<String> {
     let enc_key = &key[16..];
 
     let mut iv = [0u8; 16];
-    rand::Rng::fill(&mut rand::thread_rng(), &mut iv);
+    rand::rngs::OsRng.try_fill_bytes(&mut iv)?;
 
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -90,8 +91,8 @@ fn fernet_encrypt(key: &[u8; 32], plaintext: &[u8]) -> anyhow::Result<String> {
     head.extend_from_slice(&timestamp.to_be_bytes());
     head.extend_from_slice(&iv);
 
-    let ciphertext = CbcEncrypt::new(enc_key.into(), &iv.into())
-        .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+    let ciphertext =
+        CbcEncrypt::new(enc_key.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plaintext);
 
     let mut mac = HmacSha256::new_from_slice(signing_key)?;
     mac.update(&head);
@@ -129,7 +130,9 @@ fn fernet_decrypt(key: &[u8; 32], token: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 pub fn encrypt_with_passphrase(data: &[u8], passphrase: &str) -> anyhow::Result<String> {
-    let salt: [u8; 16] = rand::Rng::r#gen(&mut rand::thread_rng());
+    anyhow::ensure!(!passphrase.is_empty(), "passphrase required");
+    let mut salt = [0u8; 16];
+    rand::rngs::OsRng.try_fill_bytes(&mut salt)?;
     let key = derive_fernet_key(passphrase, &salt);
     let token = fernet_encrypt(&key, data)?;
     Ok(format!(
@@ -164,7 +167,9 @@ pub fn unprotect_data(data: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 pub fn encode_encrypted(data: &[u8]) -> anyhow::Result<String> {
-    Ok(STANDARD.encode(protect_data(data)?))
+    let protected = protect_data(data)?;
+    anyhow::ensure!(!protected.is_empty(), "DPAPI returned no ciphertext");
+    Ok(STANDARD.encode(protected))
 }
 
 pub fn decode_encrypted(value: &str) -> anyhow::Result<Vec<u8>> {
@@ -175,6 +180,11 @@ pub fn decode_encrypted(value: &str) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_encoding_rejects_an_empty_password() {
+        assert!(encrypt_with_passphrase(b"synthetic", "").is_err());
+    }
 
     #[test]
     fn fernet_roundtrip() {

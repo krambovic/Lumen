@@ -2,18 +2,19 @@
 //! rotation, atomic writes, corrupt-file quarantine and path normalization.
 
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
 use crate::constants::{
-    configs_dir, log_dir, runtime_dir, singbox_configs_dir, singbox_templates_dir,
-    xray_configs_dir, xray_templates_dir, singbox_path_default, xray_path_default,
+    configs_dir, log_dir, runtime_dir, singbox_configs_dir, singbox_path_default,
+    singbox_templates_dir, xray_configs_dir, xray_path_default, xray_templates_dir,
 };
-use crate::models::{AppState, AppSettings};
+use crate::models::{AppSettings, AppState};
 use crate::path_utils::normalize_configured_path;
-use crate::routing_presets::{build_routing_preset, ROUTING_PRESET_BLOCKED};
+use crate::routing_presets::{ROUTING_PRESET_BLOCKED, build_routing_preset};
 use crate::security::{
     decode_encrypted, decrypt_with_passphrase, encode_encrypted, encrypt_with_passphrase,
     is_passphrase_encrypted,
@@ -37,11 +38,28 @@ pub enum StateLoadError {
     WrongPassphrase,
     #[error("{0}")]
     Corrupt(String),
+    #[error("Не удалось защитить профиль или резервную копию: {0}")]
+    Protection(String),
+    #[error("Ошибка файла профиля или резервной копии: {0}")]
+    Io(#[from] io::Error),
 }
 
 pub struct StateStorage {
     pub state_file: PathBuf,
     inner: Mutex<StorageInner>,
+    encrypt: fn(&[u8], StateEncoding, &str) -> anyhow::Result<String>,
+}
+
+fn encrypt_payload(
+    payload: &[u8],
+    encoding: StateEncoding,
+    passphrase: &str,
+) -> anyhow::Result<String> {
+    match encoding {
+        StateEncoding::Passphrase => encrypt_with_passphrase(payload, passphrase),
+        StateEncoding::Dpapi => encode_encrypted(payload),
+        StateEncoding::Plain => anyhow::bail!("no protection selected"),
+    }
 }
 
 struct StorageInner {
@@ -63,7 +81,10 @@ pub fn is_legacy_bundled_singbox_path(value: &str) -> bool {
     if raw.is_empty() {
         return false;
     }
-    let normalized = raw.replace('/', "\\").trim_start_matches(".\\").to_lowercase();
+    let normalized = raw
+        .replace('/', "\\")
+        .trim_start_matches(".\\")
+        .to_lowercase();
     if normalized == "core\\sing-box.exe"
         || normalized == "core\\sing-box-extended-1.14.1-2.7.2\\sing-box.exe"
     {
@@ -83,9 +104,7 @@ pub fn is_legacy_bundled_singbox_path(value: &str) -> bool {
             .map(|p| p.join("core").join("sing-box.exe"))
             .unwrap_or_default(),
     ];
-    legacy_bundles
-        .iter()
-        .any(|b| same_path(&candidate, b))
+    legacy_bundles.iter().any(|b| same_path(&candidate, b))
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -93,9 +112,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
         == b.to_string_lossy().to_lowercase().replace('/', "\\")
 }
 
-fn ensure_dirs() {
+fn ensure_dirs(state_file: &Path) -> io::Result<()> {
+    if let Some(parent) = state_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // A custom store (including a disposable test profile) must not initialize
+    // unrelated directories in the user's default data root.
+    if state_file != crate::constants::state_file() {
+        return Ok(());
+    }
     for dir in [
-        crate::constants::data_dir().clone(),
         configs_dir(),
         singbox_templates_dir(),
         xray_templates_dir(),
@@ -104,8 +130,9 @@ fn ensure_dirs() {
         runtime_dir(),
         log_dir(),
     ] {
-        let _ = fs::create_dir_all(dir);
+        fs::create_dir_all(dir)?;
     }
+    Ok(())
 }
 
 /// Normalized profile reference: relative to the profile dir when possible.
@@ -134,12 +161,11 @@ fn normalize_profile_reference(value: &str, base: &Path) -> String {
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_string())
         .collect();
-    let candidate_folded: Vec<String> = candidate_parts
-        .iter()
-        .map(|p| p.to_lowercase())
-        .collect();
+    let candidate_folded: Vec<String> = candidate_parts.iter().map(|p| p.to_lowercase()).collect();
     let legacy_names = ["lumen kvn", "lumenkvn", "lumen-kvn", "lumen_kvn"];
-    let contains_legacy_name = candidate_folded.iter().any(|p| legacy_names.contains(&p.as_str()));
+    let contains_legacy_name = candidate_folded
+        .iter()
+        .any(|p| legacy_names.contains(&p.as_str()));
     if candidate_folded.len() >= base_tail.len() {
         for index in (0..=candidate_folded.len() - base_tail.len()).rev() {
             if &candidate_folded[index..index + base_tail.len()] != base_tail.as_slice() {
@@ -177,21 +203,16 @@ fn normalize_state_paths(mut state: AppState) -> AppState {
     if is_legacy_bundled_singbox_path(&singbox) {
         singbox = String::new();
     }
-    state.settings.xray_path = normalize_configured_path(
-        &state.settings.xray_path,
-        Some(&xray_default),
-        true,
-        true,
-    );
-    state.settings.singbox_path = normalize_configured_path(&singbox, Some(&singbox_default), true, true);
+    state.settings.xray_path =
+        normalize_configured_path(&state.settings.xray_path, Some(&xray_default), true, true);
+    state.settings.singbox_path =
+        normalize_configured_path(&singbox, Some(&singbox_default), true, true);
     state.settings.xray_config_file =
         normalize_profile_reference(&state.settings.xray_config_file, &xray_configs_dir());
     state.settings.xray_template_file =
         normalize_profile_reference(&state.settings.xray_template_file, &xray_templates_dir());
-    state.settings.singbox_config_file = normalize_profile_reference(
-        &state.settings.singbox_config_file,
-        &singbox_configs_dir(),
-    );
+    state.settings.singbox_config_file =
+        normalize_profile_reference(&state.settings.singbox_config_file, &singbox_configs_dir());
     state.settings.singbox_template_file = normalize_profile_reference(
         &state.settings.singbox_template_file,
         &singbox_templates_dir(),
@@ -207,9 +228,9 @@ fn default_state() -> AppState {
 
 impl StateStorage {
     pub fn new(state_file: PathBuf) -> Self {
-        ensure_dirs();
         Self {
             state_file,
+            encrypt: encrypt_payload,
             inner: Mutex::new(StorageInner {
                 passphrase: String::new(),
                 encoding: None,
@@ -231,7 +252,11 @@ impl StateStorage {
     }
 
     fn backup_path(&self, index: usize) -> PathBuf {
-        let mut name = self.state_file.file_name().unwrap_or_default().to_os_string();
+        let mut name = self
+            .state_file
+            .file_name()
+            .unwrap_or_default()
+            .to_os_string();
         name.push(format!(".bak{index}"));
         self.state_file.with_file_name(name)
     }
@@ -243,12 +268,12 @@ impl StateStorage {
         self.state_file.with_file_name(name)
     }
 
-    fn serialize_state(state: &AppState) -> String {
+    fn serialize_state(state: &AppState) -> Result<String, StateLoadError> {
         let mut payload = state.to_dict();
         if let Some(settings) = payload.get_mut("settings").and_then(|v| v.as_object_mut()) {
             Self::normalize_settings_payload_paths(settings);
         }
-        serde_json::to_string_pretty(&payload).unwrap_or_default()
+        serde_json::to_string_pretty(&payload).map_err(|e| StateLoadError::Corrupt(e.to_string()))
     }
 
     fn normalize_settings_payload_paths(settings: &mut Map<String, Value>) {
@@ -267,21 +292,23 @@ impl StateStorage {
             singbox = String::new();
         }
         let singbox = normalize_configured_path(&singbox, Some(&singbox_default), true, true);
-        let xray_config = normalize_profile_reference(&get("xray_config_file"), &xray_configs_dir());
+        let xray_config =
+            normalize_profile_reference(&get("xray_config_file"), &xray_configs_dir());
         let xray_template =
             normalize_profile_reference(&get("xray_template_file"), &xray_templates_dir());
         let singbox_config =
             normalize_profile_reference(&get("singbox_config_file"), &singbox_configs_dir());
-        let singbox_template = normalize_profile_reference(
-            &get("singbox_template_file"),
-            &singbox_templates_dir(),
-        );
+        let singbox_template =
+            normalize_profile_reference(&get("singbox_template_file"), &singbox_templates_dir());
         settings.insert("xray_path".into(), Value::String(xray));
         settings.insert("singbox_path".into(), Value::String(singbox));
         settings.insert("xray_config_file".into(), Value::String(xray_config));
         settings.insert("xray_template_file".into(), Value::String(xray_template));
         settings.insert("singbox_config_file".into(), Value::String(singbox_config));
-        settings.insert("singbox_template_file".into(), Value::String(singbox_template));
+        settings.insert(
+            "singbox_template_file".into(),
+            Value::String(singbox_template),
+        );
     }
 
     /// Decode raw state text, returning the state plus whether paths were
@@ -332,31 +359,81 @@ impl StateStorage {
         Ok((normalized, changed, encoding))
     }
 
-    fn encode_state(&self, state: &AppState, encoding: StateEncoding, passphrase: &str) -> String {
-        let payload = Self::serialize_state(state);
+    fn protected_payload(
+        &self,
+        payload: &str,
+        encoding: StateEncoding,
+        passphrase: &str,
+    ) -> Result<String, StateLoadError> {
+        (self.encrypt)(payload.as_bytes(), encoding, passphrase)
+            .map_err(|e| StateLoadError::Protection(e.to_string()))
+    }
+
+    fn encode_state(
+        &self,
+        state: &AppState,
+        encoding: StateEncoding,
+        passphrase: &str,
+    ) -> Result<String, StateLoadError> {
+        let payload = Self::serialize_state(state)?;
         match encoding {
-            StateEncoding::Passphrase => encrypt_with_passphrase(payload.as_bytes(), passphrase)
-                .unwrap_or(payload),
-            StateEncoding::Dpapi => encode_encrypted(payload.as_bytes()).unwrap_or(payload),
-            StateEncoding::Plain => payload,
+            StateEncoding::Plain => Ok(payload),
+            _ => self.protected_payload(&payload, encoding, passphrase),
         }
     }
 
-    fn atomic_write_path(path: &Path, content: &str) -> anyhow::Result<()> {
-        let staged = path.with_file_name(format!(
-            ".{}.migration.tmp",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        fs::write(&staged, content)?;
-        fs::rename(&staged, path)?;
-        Ok(())
+    fn write_new(
+        path: &Path,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut file = fs::File::create_new(path)?;
+        let result = write(&mut file).and_then(|_| file.sync_all());
+        drop(file);
+        if result.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        result
+    }
+
+    /// Exports and backups use a unique sibling, never an unrelated user sidecar.
+    fn stage_and_replace(
+        path: &Path,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let scratch = path.with_file_name(format!(".lumen-{}.tmp", uuid::Uuid::new_v4()));
+        Self::write_new(&scratch, write)?;
+        let result = fs::rename(&scratch, path);
+        if result.is_err() {
+            let _ = fs::remove_file(&scratch);
+        }
+        result
+    }
+
+    fn atomic_write_path(path: &Path, content: &str) -> io::Result<()> {
+        Self::stage_and_replace(path, |file| file.write_all(content.as_bytes()))
+    }
+
+    fn write_profile(&self, content: &str) -> io::Result<()> {
+        let staged = self.tmp_path();
+        if staged.try_exists()? {
+            // Preserve a previous recovery candidate until its replacement is synced.
+            Self::atomic_write_path(&staged, content)?;
+        } else {
+            // In particular, a first write is discoverable immediately after sync.
+            Self::write_new(&staged, |file| file.write_all(content.as_bytes()))?;
+        }
+        fs::rename(staged, &self.state_file)
     }
 
     fn quarantine_unreadable_state(&self) -> Option<PathBuf> {
         if !self.state_file.exists() {
             return None;
         }
-        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let stamp = format!(
+            "{}-{}",
+            chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+            uuid::Uuid::new_v4()
+        );
         let quarantine = self.state_file.with_file_name(format!(
             "{}.corrupt-{stamp}",
             self.state_file
@@ -368,58 +445,121 @@ impl StateStorage {
         Some(quarantine)
     }
 
-    fn normalize_backup_paths_once(&self, passphrase: &str) {
+    fn normalize_backup_paths_once(&self, passphrase: &str) -> Result<(), StateLoadError> {
         let marker = self.state_file.with_file_name(PATH_MIGRATION_MARKER);
-        if marker.is_file() {
-            return;
+        if marker.try_exists()? {
+            return Ok(());
         }
         let mut complete = true;
+        let mut changes = Vec::new();
         for index in 1..=BACKUP_COUNT {
             let backup = self.backup_path(index);
-            if !backup.is_file() {
+            if !backup.try_exists()? {
                 continue;
             }
-            let Ok(raw_text) = fs::read_to_string(&backup) else {
+            let Ok(raw) = fs::read_to_string(&backup) else {
                 complete = false;
                 continue;
             };
-            match self.decode_state_details(&raw_text, passphrase) {
-                Ok((state, changed, encoding)) => {
-                    if changed {
-                        let content = self.encode_state(&state, encoding, passphrase);
-                        let _ = Self::atomic_write_path(&backup, &content);
-                    }
+            match self.decode_state_details(&raw, passphrase) {
+                Ok((state, true, encoding)) => {
+                    let content = self.encode_state(&state, encoding, passphrase)?;
+                    changes.push((backup, content));
                 }
+                Ok(_) => (),
                 Err(_) => complete = false,
             }
         }
-        if complete {
-            let _ = Self::atomic_write_path(&marker, "complete\n");
+        // A later encryption failure must not partially migrate earlier snapshots.
+        for (backup, content) in changes {
+            Self::atomic_write_path(&backup, &content)?;
         }
+        if complete {
+            Self::atomic_write_path(&marker, "complete\n")?;
+        }
+        Ok(())
     }
 
-    fn rotate_backups(&self) {
-        let Ok(meta) = fs::metadata(&self.state_file) else {
-            return;
-        };
-        if meta.len() == 0 {
-            return;
-        }
-        for index in (2..=BACKUP_COUNT).rev() {
-            let previous = self.backup_path(index - 1);
+    /// Prepare all encryption before touching the backup chain. On password
+    /// enrollment protect both the former main file and any surviving plain
+    /// backups, including noncontiguous ones. Preserve old encodings otherwise.
+    fn rotate_backups(&self, passphrase: &str) -> Result<(), StateLoadError> {
+        let rotate = self.state_file.try_exists()? && fs::metadata(&self.state_file)?.len() != 0;
+        let mut plan = Vec::new();
+        for index in (1..=BACKUP_COUNT).rev() {
             let current = self.backup_path(index);
-            if previous.is_file() {
-                let _ = fs::rename(&previous, &current);
+            let previous = if index == 1 {
+                self.state_file.clone()
+            } else {
+                self.backup_path(index - 1)
+            };
+            let source = if rotate && previous.try_exists()? {
+                previous
+            } else if !passphrase.is_empty() && current.try_exists()? {
+                current.clone()
+            } else {
+                continue;
+            };
+            let mut protected = None;
+            if !passphrase.is_empty() {
+                let mut file = fs::File::open(&source)?;
+                let mut prefix = [0; crate::security::ENCRYPTED_PREFIX.len() + 1];
+                let len = file.read(&mut prefix)?;
+                if !is_passphrase_encrypted(std::str::from_utf8(&prefix[..len]).unwrap_or("")) {
+                    let raw = fs::read_to_string(&source)?;
+                    if raw.trim_start().starts_with(['{', '[']) {
+                        protected = Some(self.protected_payload(
+                            &raw,
+                            StateEncoding::Passphrase,
+                            passphrase,
+                        )?);
+                    }
+                }
+            }
+            plan.push((source, current, protected));
+        }
+        for (source, target, protected) in plan {
+            if let Some(content) = protected {
+                Self::atomic_write_path(&target, &content)?;
+            } else if source == self.state_file {
+                Self::stage_and_replace(&target, |file| {
+                    io::copy(&mut fs::File::open(&source)?, file)?;
+                    Ok(())
+                })?;
+            } else if source != target {
+                fs::rename(source, target)?;
             }
         }
-        let backup = self.backup_path(1);
-        let staged = backup.with_file_name(format!(
-            ".{}.tmp",
-            backup.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        if fs::copy(&self.state_file, &staged).is_ok() {
-            let _ = fs::rename(&staged, &backup);
+        Ok(())
+    }
+
+    fn restore_or_normalize(
+        &self,
+        candidate: &Path,
+        raw: &str,
+        state: &AppState,
+        encoding: StateEncoding,
+        changed: bool,
+        passphrase: &str,
+    ) -> Result<(), StateLoadError> {
+        let replacement = if changed {
+            Some(self.encode_state(state, encoding, passphrase)?)
+        } else {
+            None
+        };
+        // Finish every fallible encryption before moving an existing primary.
+        self.normalize_backup_paths_once(passphrase)?;
+        if candidate != self.state_file {
+            if self.state_file.try_exists()? && self.quarantine_unreadable_state().is_none() {
+                return Err(StateLoadError::Corrupt(
+                    "Не удалось сохранить повреждённый профиль".into(),
+                ));
+            }
+            Self::atomic_write_path(&self.state_file, replacement.as_deref().unwrap_or(raw))?;
+        } else if let Some(content) = replacement {
+            self.write_profile(&content)?;
         }
+        Ok(())
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -431,7 +571,7 @@ impl StateStorage {
 
     /// Load state; returns Err(PassphraseRequired) when locked.
     pub fn load(&self) -> Result<AppState, StateLoadError> {
-        ensure_dirs();
+        ensure_dirs(&self.state_file)?;
         let mut inner = self.lock();
         inner.load_state = LoadState::Unloaded;
         let passphrase = inner.passphrase.clone();
@@ -462,41 +602,35 @@ impl StateStorage {
                     continue;
                 }
             };
-            let (state, paths_migrated, encoding) =
-                match self.decode_state_details(&raw_text, &passphrase) {
-                    Ok(v) => v,
-                    Err(StateLoadError::PassphraseRequired) => {
-                        inner.load_state = LoadState::Locked;
-                        return Err(StateLoadError::PassphraseRequired);
-                    }
-                    Err(StateLoadError::WrongPassphrase) => {
-                        inner.load_state = LoadState::Locked;
-                        return Err(StateLoadError::WrongPassphrase);
-                    }
-                    Err(e) => {
-                        errors.push(format!("{}: {e}", candidate.display()));
-                        continue;
-                    }
-                };
-            if candidate != &self.state_file {
-                self.quarantine_unreadable_state();
-                let restored_content = if paths_migrated {
-                    self.encode_state(&state, encoding, &passphrase)
-                } else {
-                    raw_text.trim().to_string()
-                };
-                if let Err(e) = Self::atomic_write_path(&self.state_file, &restored_content) {
-                    errors.push(format!("restore: {e}"));
-                    inner.load_state = LoadState::Error;
-                    return Err(StateLoadError::Corrupt(format!("restore failed: {e}")));
+            let (state, paths_migrated, encoding) = match self.decode_state_details(
+                &raw_text,
+                &passphrase,
+            ) {
+                Ok(v) => v,
+                Err(StateLoadError::PassphraseRequired) => {
+                    inner.load_state = LoadState::Locked;
+                    return Err(StateLoadError::PassphraseRequired);
                 }
-            } else if paths_migrated {
-                let content = self.encode_state(&state, encoding, &passphrase);
-                let _ = Self::atomic_write_path(&self.state_file, &content);
-            }
+                Err(StateLoadError::WrongPassphrase) => {
+                    inner.load_state = LoadState::Locked;
+                    return Err(StateLoadError::WrongPassphrase);
+                }
+                Err(e) => {
+                    errors.push(format!("{}: {e}", candidate.display()));
+                    continue;
+                }
+            };
+            inner.load_state = LoadState::Error;
+            self.restore_or_normalize(
+                candidate,
+                &raw_text,
+                &state,
+                encoding,
+                paths_migrated,
+                &passphrase,
+            )?;
             inner.encoding = Some(encoding);
             inner.load_state = LoadState::Loaded;
-            self.normalize_backup_paths_once(&passphrase);
             return Ok(state);
         }
         let quarantine = self.quarantine_unreadable_state();
@@ -510,11 +644,21 @@ impl StateStorage {
             quarantine
                 .map(|q| format!(" Файл сохранён как {}.", q.display()))
                 .unwrap_or_default(),
-            errors.iter().take(4).cloned().collect::<Vec<_>>().join("; ")
+            errors
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
         )))
     }
 
-    fn save_encoding(&self, state: &AppState, encoding: Option<StateEncoding>, passphrase: &str) -> StateEncoding {
+    fn save_encoding(
+        &self,
+        state: &AppState,
+        encoding: Option<StateEncoding>,
+        passphrase: &str,
+    ) -> StateEncoding {
         // Keep the loaded encoding and protect newly stored proxy secrets.
         if !passphrase.is_empty() {
             return StateEncoding::Passphrase;
@@ -529,7 +673,7 @@ impl StateStorage {
     }
 
     pub fn save(&self, state: &AppState) -> Result<(), StateLoadError> {
-        ensure_dirs();
+        ensure_dirs(&self.state_file)?;
         let mut inner = self.lock();
         if inner.load_state != LoadState::Loaded {
             let candidates = [
@@ -544,20 +688,20 @@ impl StateStorage {
                     "Профиль не загружен: запись заблокирована".into(),
                 ));
             }
-            // A genuinely new store has no existing data to overwrite.
-            inner.load_state = LoadState::Loaded;
         }
-        let passphrase = inner.passphrase.clone();
-        let encoding = self.save_encoding(state, inner.encoding, &passphrase);
-        let content = self.encode_state(state, encoding, &passphrase);
-        self.rotate_backups();
-        Self::atomic_write_path(&self.state_file, &content)
-            .map_err(|e| StateLoadError::Corrupt(format!("write failed: {e}")))
+        let passphrase = &inner.passphrase;
+        let encoding = self.save_encoding(state, inner.encoding, passphrase);
+        let content = self.encode_state(state, encoding, passphrase)?;
+        self.rotate_backups(passphrase)?;
+        self.write_profile(&content)?;
+        inner.encoding = Some(encoding);
+        inner.load_state = LoadState::Loaded;
+        Ok(())
     }
 
     pub fn export_backup(&self, path: &Path, passphrase: &str) -> Result<(), StateLoadError> {
         let state = self.load()?;
-        let payload = Self::serialize_state(&state);
+        let payload = Self::serialize_state(&state)?;
         let content = if passphrase.is_empty() {
             payload
         } else {
@@ -624,7 +768,104 @@ mod quarantine_tests {
         let quarantined = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .any(|entry| entry.file_name().to_string_lossy().starts_with("state.json.corrupt-"));
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.corrupt-")
+            });
         assert!(quarantined);
     }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    fn fake_protection(_: &[u8], encoding: StateEncoding, _: &str) -> anyhow::Result<String> {
+        Ok(format!("XFENC1:fixture:{encoding:?}"))
+    }
+
+    fn deny_protection(_: &[u8], _: StateEncoding, _: &str) -> anyhow::Result<String> {
+        anyhow::bail!("synthetic encryption failure")
+    }
+
+    fn snapshot(label: &str) -> AppState {
+        let mut state = AppState::default();
+        state.manual_groups = vec![label.to_string()];
+        state
+    }
+
+    #[test]
+    fn both_ciphers_fail_closed_before_save_rotation_and_migration() {
+        for encoding in [StateEncoding::Passphrase, StateEncoding::Dpapi] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = StateStorage::new(temp.path().join("test.enc"));
+            store.encrypt = deny_protection;
+            let password = if encoding == StateEncoding::Passphrase {
+                "fixture"
+            } else {
+                ""
+            };
+            store.set_passphrase(password);
+            store.lock().encoding = Some(encoding);
+            store.lock().load_state = LoadState::Loaded;
+            fs::write(&store.state_file, "previous").unwrap();
+            fs::write(store.backup_path(1), "backup").unwrap();
+            let state = snapshot("synthetic-profile");
+            assert!(matches!(
+                store.save(&state),
+                Err(StateLoadError::Protection(_))
+            ));
+            for candidate in [&store.state_file, &store.backup_path(1)] {
+                assert!(matches!(
+                    store.restore_or_normalize(candidate, "raw", &state, encoding, true, password),
+                    Err(StateLoadError::Protection(_))
+                ));
+            }
+            assert_eq!(fs::read_to_string(&store.state_file).unwrap(), "previous");
+            assert_eq!(fs::read_to_string(store.backup_path(1)).unwrap(), "backup");
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn backup_protection_preflight_precedes_every_rotation() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = StateStorage::new(temp.path().join("test.enc"));
+        store.lock().load_state = LoadState::Loaded;
+        store.lock().encoding = Some(StateEncoding::Plain);
+        store.set_passphrase("fixture");
+        fs::write(&store.state_file, r#"{"old":1}"#).unwrap();
+        fs::write(store.backup_path(1), r#"{"old":2}"#).unwrap();
+        store.encrypt = |bytes, encoding, password| {
+            if bytes == br#"{"old":1}"# {
+                anyhow::bail!("synthetic backup error");
+            }
+            fake_protection(bytes, encoding, password)
+        };
+        let state = snapshot("new");
+        assert!(store.save(&state).is_err());
+        assert_eq!(
+            fs::read_to_string(&store.state_file).unwrap(),
+            r#"{"old":1}"#
+        );
+        assert_eq!(
+            fs::read_to_string(store.backup_path(1)).unwrap(),
+            r#"{"old":2}"#
+        );
+        assert!(!store.backup_path(2).exists());
+        assert_eq!(store.lock().encoding, Some(StateEncoding::Plain));
+        store.encrypt = fake_protection;
+        store.save(&state).unwrap();
+        assert_eq!(store.lock().encoding, Some(StateEncoding::Passphrase));
+        for file in [
+            &store.state_file,
+            &store.backup_path(1),
+            &store.backup_path(2),
+        ] {
+            assert!(is_passphrase_encrypted(&fs::read_to_string(file).unwrap()));
+        }
+    }
+
 }
