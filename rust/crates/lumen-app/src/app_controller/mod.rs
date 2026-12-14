@@ -271,6 +271,18 @@ pub(crate) struct ZapretWaits {
     pub binding: Option<(u64, String, String, String, String, Instant)>,
 }
 
+impl ZapretWaits {
+    fn finish_pre_connect(&mut self, generation: u64) -> bool {
+        self.pre_connect.take_if(|(_, _, current, _)| *current == generation).is_some()
+    }
+
+    fn binding_host(&self, token: u64) -> Option<String> {
+        self.binding.as_ref()
+            .filter(|(current, ..)| *current == token)
+            .map(|(_, _, _, _, host, _)| host.clone())
+    }
+}
+
 /// Single-worker Zapret DNS pool (`ThreadPoolExecutor(max_workers=1)`).
 pub(crate) struct ZapretDnsPool {
     sender: Option<UnboundedSender<(String, Instant, ZapretResolve)>>,
@@ -726,7 +738,7 @@ impl AppController {
                         self.on_zapret_binding_ips(token, &host, ips);
                     }
                     ZapretResolve::PreConnect { action, reason, generation } => {
-                        if self.zapret_waits.pre_connect.take().is_some()
+                        if self.zapret_waits.finish_pre_connect(generation)
                             && self.transitions.active
                             && !self.shutting_down()
                         {
@@ -2441,11 +2453,7 @@ impl AppController {
             DelayedAction::CountryDetectBatch => self.process_country_detection_batch(),
             DelayedAction::StartCountryIpResolution => self.start_country_ip_resolution(),
             DelayedAction::ZapretPreConnectTimeout { action, reason, generation } => {
-                if self
-                    .zapret_waits
-                    .pre_connect
-                    .take()
-                    .is_some()
+                if self.zapret_waits.finish_pre_connect(generation)
                     && self.transitions.active
                     && !self.shutting_down()
                 {
@@ -2453,12 +2461,8 @@ impl AppController {
                 }
             }
             DelayedAction::ZapretBindingTimeout { token } => {
-                let pending = self
-                    .zapret_waits
-                    .binding
-                    .take()
-                    .filter(|(pending, ..)| *pending == token);
-                if let Some((_, _, _, _, host, _)) = pending {
+                // The completion handler consumes the matching wait exactly once.
+                if let Some(host) = self.zapret_waits.binding_host(token) {
                     self.on_zapret_binding_ips(token, &host, Vec::new());
                 }
             }

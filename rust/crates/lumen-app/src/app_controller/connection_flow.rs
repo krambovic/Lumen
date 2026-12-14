@@ -747,16 +747,14 @@ impl AppController {
 
     /// The `apply(ips)` completion of `sync_zapret_server_binding`.
     pub(crate) fn on_zapret_binding_ips(&mut self, token: u64, host: &str, ips: Vec<String>) {
-        let Some((pending_token, node_id, preset, label, _, _)) = self.zapret_waits.binding.take()
-        else {
-            return;
-        };
-        if pending_token != token {
-            return;
-        }
         if token != self.zapret_scope_token || self.shutting_down() {
             return;
         }
+        let Some((_, node_id, preset, label, _, _)) = self.zapret_waits.binding
+            .take_if(|(pending_token, ..)| *pending_token == token)
+        else {
+            return;
+        };
         if ips.is_empty() {
             self.log(&format!(
                 "[zapret] не удалось определить IP сервера {host} — Zapret для сервера не запущен"

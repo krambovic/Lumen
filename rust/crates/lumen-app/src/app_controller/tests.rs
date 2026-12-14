@@ -49,6 +49,24 @@ fn audit_completion_survives_log_overflow_exactly_once() {
 }
 
 #[test]
+fn audit_old_timeout_or_completion_cannot_consume_the_new_wait() {
+    let (mut c, _root) = test_controller();
+    let now = Instant::now();
+    c.zapret_waits.pre_connect = Some(("test", String::new(), 2, now));
+    assert!(!c.zapret_waits.finish_pre_connect(1));
+    assert!(c.zapret_waits.finish_pre_connect(2));
+    assert!(!c.zapret_waits.finish_pre_connect(2));
+
+    c.zapret_scope_token = 2;
+    c.zapret_waits.binding = Some((2, "node".into(), "preset".into(), "label".into(), "test.invalid".into(), now));
+    c.on_zapret_binding_ips(1, "old.invalid", Vec::new());
+    assert!(c.zapret_waits.binding_host(1).is_none());
+    assert_eq!(c.zapret_waits.binding_host(2).as_deref(), Some("test.invalid"));
+    c.on_zapret_binding_ips(2, "test.invalid", Vec::new());
+    assert!(c.zapret_waits.binding.is_none());
+}
+
+#[test]
 fn finished_transition_clears_the_auto_switch_flag() {
     let (mut controller, _root) = test_controller();
     controller.runtime.auto_switch_transitioning = true;
