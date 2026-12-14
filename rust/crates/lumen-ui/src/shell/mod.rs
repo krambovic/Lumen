@@ -72,8 +72,6 @@ const CHROME_SETTLE: &str = "lumen-chrome-settle";
 /// Geometry-save debounce (`saveGeometryTimer` interval).
 const GEOMETRY_SAVE_DELAY: Duration = Duration::from_millis(500);
 const BACKDROP_REFRESH_DELAY: Duration = Duration::from_millis(150);
-/// Legacy file cleanup delay (`QTimer.singleShot(800, ...)`).
-const LEGACY_CLEANUP_DELAY: Duration = Duration::from_millis(800);
 /// `bridge.startDeferred` fallback timer.
 const START_DEFERRED_FALLBACK: Duration = Duration::from_millis(750);
 /// System color-scheme refresh cadence.
@@ -252,7 +250,6 @@ pub struct ShellApp {
     start_in_tray: bool,
     first_frame_done: bool,
     deferred_fallback_deadline: Option<Instant>,
-    legacy_cleanup_scheduled: bool,
     system_dark: bool,
     system_dark_refresh_at: Instant,
     installed_font_family: Option<String>,
@@ -326,7 +323,6 @@ impl ShellApp {
             start_in_tray,
             first_frame_done: false,
             deferred_fallback_deadline: None,
-            legacy_cleanup_scheduled: false,
             system_dark: false,
             system_dark_refresh_at: Instant::now(),
             installed_font_family: None,
@@ -618,16 +614,6 @@ impl ShellApp {
             }
         }
         self.apply_mica(ctx, true);
-        // QTimer.singleShot(800, _cleanup_legacy_files): the legacy startup
-        // cleanup must never hold the GUI before the window is visible.
-        if !self.legacy_cleanup_scheduled {
-            self.legacy_cleanup_scheduled = true;
-            std::thread::spawn(move || {
-                std::thread::sleep(LEGACY_CLEANUP_DELAY);
-                win_native::cleanup_legacy_root_program_install();
-                win_native::cleanup_legacy_executable_bridge();
-            });
-        }
         // initial deep link dispatch (QTimer.singleShot(0, ...)).
         if !self.initial_deep_link.is_empty() {
             let link = std::mem::take(&mut self.initial_deep_link);
