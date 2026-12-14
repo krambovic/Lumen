@@ -1,6 +1,10 @@
 //! Data directory resolution and legacy brand-name migration (`data_paths.py`).
 
+use crate::storage::StateStorage;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const PORTABLE_MARKERS: [&str; 2] = ["portable.txt", "portable"];
@@ -12,314 +16,260 @@ pub const MIGRATION_ROOT_BACKUPS_DIR: &str = ".legacy_root_files";
 pub const LEGACY_EPHEMERAL_ROOT_NAMES: [&str; 5] = ["cache", "logs", "runtime", "temp", "tmp"];
 
 pub fn is_writable(path: &Path) -> bool {
-    if let Err(_) = fs::create_dir_all(path) {
+    if fs::create_dir_all(path).is_err() {
         return false;
     }
-    let probe = path.join(".write_test");
-    match fs::write(&probe, "ok") {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe);
-            true
+    // Never truncate an unrelated .write_test left by another program.
+    let probe = path.join(format!(".lumen-write-{}", uuid::Uuid::new_v4()));
+    match fs::File::create_new(&probe) {
+        Ok(file) => {
+            drop(file);
+            fs::remove_file(probe).is_ok()
         }
         Err(_) => false,
     }
 }
 
-fn backup_conflicting_state(source: &Path, target: &Path) {
-    for name in ["state.enc", "traffic_history.json", "install_id"] {
-        let source_file = source.join(name);
-        let target_file = target.join(name);
-        let backup_file = target.join(format!("{name}{MIGRATION_BACKUP_SUFFIX}"));
-        if !source_file.is_file() || !target_file.is_file() || backup_file.exists() {
-            continue;
-        }
-        let _ = fs::copy(&target_file, &backup_file);
-    }
-}
-
 fn migration_source_id(source: &Path) -> String {
-    let normalized = dunce_normalize(source).replace('\\', "/").to_lowercase();
-    let digest = Sha256::digest(normalized.as_bytes());
-    hex(&digest)
-}
-
-use sha2::{Digest, Sha256};
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
-fn dunce_normalize(path: &Path) -> String {
-    // Absolute, lexical normalization (no symlink resolution needed for parity).
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
-    };
-    abs.to_string_lossy().to_string()
+    let normalized = source.to_string_lossy().replace('\\', "/").to_lowercase();
+    format!("{:x}", Sha256::digest(normalized.as_bytes()))
 }
 
 fn is_migration_id(value: &str) -> bool {
     value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn read_migration_ids(marker: &Path) -> Vec<String> {
-    match fs::read_to_string(marker) {
-        Ok(text) => text
-            .lines()
-            .map(|l| l.trim().to_lowercase())
-            .filter(|l| is_migration_id(l))
-            .collect(),
-        Err(_) => Vec::new(),
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Entry {
+    Directory,
+    File([u8; 32]),
+}
+
+type Inventory = BTreeMap<PathBuf, Entry>;
+
+/// A missing entry is distinct from an inaccessible one. Never follow links
+/// (including Windows junctions) during migration.
+fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("reparse point in migration path"));
+        }
+    }
+    if meta.is_symlink() || !(meta.is_dir() || meta.is_file()) {
+        return Err(io::Error::other("unsupported migration entry"));
+    }
+    Ok(Some(meta))
+}
+
+fn digest(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(hash.finalize().into());
+        }
+        hash.update(&buffer[..n]);
     }
 }
 
-fn write_migration_ids(marker: &Path, source_ids: &mut Vec<String>) {
-    source_ids.sort();
-    let _ = fs::write(marker, source_ids.join("\n"));
+fn inventory(root: &Path) -> io::Result<Inventory> {
+    inventory_with(root, |dir| fs::read_dir(dir))
 }
 
-fn files_equal(a: &Path, b: &Path) -> bool {
-    match (fs::read(a), fs::read(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
-    }
-}
-
-fn copied_tree_matches(source: &Path, target: &Path) -> bool {
-    for entry in walk_files(source) {
-        let relative = match entry.strip_prefix(source) {
-            Ok(r) => r.to_path_buf(),
-            Err(_) => continue,
-        };
-        let target_file = target.join(&relative);
-        if !target_file.is_file() || !files_equal(&entry, &target_file) {
-            return false;
-        }
-    }
-    true
-}
-
-fn walk_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
-fn merge_additional_legacy_data(source: &Path, target: &Path, source_id: &str) -> bool {
-    let conflict_root = target.join(MIGRATION_CONFLICTS_DIR).join(source_id);
-    for entry in walk_files(source) {
-        let relative = match entry.strip_prefix(source) {
-            Ok(r) => r.to_path_buf(),
-            Err(_) => continue,
-        };
-        let target_file = target.join(&relative);
-        if !target_file.exists() {
-            if let Some(parent) = target_file.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::copy(&entry, &target_file);
-            continue;
-        }
-        if target_file.is_file() && files_equal(&entry, &target_file) {
-            continue;
-        }
-        let conflict_file = conflict_root.join(&relative);
-        if let Some(parent) = conflict_file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::copy(&entry, &conflict_file);
-    }
-    for entry in walk_files(source) {
-        let relative = match entry.strip_prefix(source) {
-            Ok(r) => r.to_path_buf(),
-            Err(_) => continue,
-        };
-        let target_file = target.join(&relative);
-        let conflict_file = conflict_root.join(&relative);
-        let target_matches = target_file.is_file() && files_equal(&entry, &target_file);
-        let conflict_matches = conflict_file.is_file() && files_equal(&entry, &conflict_file);
-        if !target_matches && !conflict_matches {
-            return false;
-        }
-    }
-    true
-}
-
-fn remove_migrated_source(source: &Path) {
-    let _ = fs::remove_dir_all(source);
-    if let Some(parent) = source.parent() {
-        let _ = fs::remove_dir(parent);
-    }
-}
-
-fn cleanup_legacy_app_root(legacy_root: &Path, target_data: &Path) -> bool {
-    let result: std::io::Result<()> = (|| {
-        if !legacy_root.is_dir() {
-            return Ok(());
-        }
-        // Never remove a root whose data migration did not finish.
-        if legacy_root.join("data").exists() {
-            return Ok(());
-        }
-        let children: Vec<PathBuf> = fs::read_dir(legacy_root)?
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        for child in &children {
-            let name = child
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if !LEGACY_EPHEMERAL_ROOT_NAMES.contains(&name.as_str()) {
-                continue;
-            }
-            if child.is_dir() {
-                let _ = fs::remove_dir_all(child);
+fn inventory_with(
+    root: &Path,
+    read: impl Fn(&Path) -> io::Result<fs::ReadDir>,
+) -> io::Result<Inventory> {
+    let mut entries = BTreeMap::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(dir) = pending.pop() {
+        for child in read(&root.join(&dir))? {
+            let child = child?;
+            let relative = dir.join(child.file_name());
+            let meta =
+                metadata(&child.path())?.ok_or_else(|| io::Error::other("entry disappeared"))?;
+            let value = if meta.is_dir() {
+                pending.push(relative.clone());
+                Entry::Directory
             } else {
-                let _ = fs::remove_file(child);
-            }
+                Entry::File(digest(&child.path())?)
+            };
+            entries.insert(relative, value);
         }
-        let remaining: Vec<PathBuf> = fs::read_dir(legacy_root)?
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        if !remaining.is_empty() {
-            let backup_root = target_data
-                .join(MIGRATION_ROOT_BACKUPS_DIR)
-                .join(migration_source_id(legacy_root));
-            fs::create_dir_all(&backup_root)?;
-            for child in &remaining {
-                let destination = backup_root.join(
-                    child
-                        .file_name()
-                        .map(|n| PathBuf::from(n.to_os_string()))
-                        .unwrap_or_else(|| PathBuf::from("unnamed")),
-                );
-                if destination.exists() {
-                    return Err(std::io::Error::other("backup destination exists"));
-                }
-                fs::rename(child, &destination)?;
-            }
-        }
-        fs::remove_dir(legacy_root)?;
-        Ok(())
-    })();
-    result.is_ok()
+    }
+    Ok(entries)
 }
 
-fn migrate_legacy_data(source: &Path, target: &Path) -> bool {
-    let source_canonical = dunce_normalize(source);
-    let target_canonical = dunce_normalize(target);
-    if source_canonical == target_canonical || !source.is_dir() {
-        return false;
+fn snapshot_id(source: &Path, entries: &Inventory) -> String {
+    let mut hash = Sha256::new();
+    hash.update(migration_source_id(source));
+    for (relative, entry) in entries {
+        let name = relative.as_os_str().as_encoded_bytes();
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name);
+        match entry {
+            Entry::Directory => hash.update([0]),
+            Entry::File(bytes) => {
+                hash.update([1]);
+                hash.update(bytes);
+            }
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// Create only missing components. A file in the way is a conflict, not a
+/// reason to remove it or to follow an unexpected directory link.
+fn ensure_subdir(root: &Path, relative: &Path) -> io::Result<bool> {
+    let mut dir = root.to_path_buf();
+    for component in relative.components() {
+        dir.push(component);
+        match metadata(&dir)? {
+            Some(m) if !m.is_dir() => return Ok(false),
+            Some(_) => (),
+            None => fs::create_dir(&dir)?,
+        }
+    }
+    Ok(true)
+}
+
+fn matches(path: &Path, expected: &Entry) -> io::Result<bool> {
+    let Some(meta) = metadata(path)? else {
+        return Ok(false);
+    };
+    match expected {
+        Entry::Directory => Ok(meta.is_dir()),
+        Entry::File(hash) => Ok(meta.is_file() && digest(path)? == *hash),
+    }
+}
+
+fn place_entry(source: &Path, root: &Path, relative: &Path, entry: &Entry) -> io::Result<bool> {
+    if !ensure_subdir(root, relative.parent().unwrap_or(Path::new("")))? {
+        return Ok(false);
+    }
+    let dest = root.join(relative);
+    if metadata(&dest)?.is_some() {
+        return matches(&dest, entry);
+    }
+    match entry {
+        Entry::Directory => fs::create_dir(&dest)?,
+        Entry::File(_) => {
+            let mut input = fs::File::open(source.join(relative))?;
+            let mut output = fs::File::create_new(&dest)?;
+            let copied = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+            drop(output);
+            if let Err(e) = copied {
+                let _ = fs::remove_file(&dest);
+                return Err(e);
+            }
+        }
+    }
+    if !matches(&dest, entry)? {
+        return Err(io::Error::other("migration copy failed verification"));
+    }
+    Ok(true)
+}
+
+fn write_marker(marker: &Path, content: &str) -> io::Result<()> {
+    let tmp = marker.with_file_name(format!(".migration-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&tmp, marker));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn migrate_legacy_data(source: &Path, target: &Path) -> io::Result<()> {
+    if metadata(source)?.is_none() {
+        return Ok(());
+    }
+    let entries = inventory(source)?;
+    fs::create_dir_all(target)?;
+    let _ = metadata(target)?;
+    let (src, dst) = (fs::canonicalize(source)?, fs::canonicalize(target)?);
+    if src == dst {
+        return Ok(());
+    }
+    if src.starts_with(&dst) || dst.starts_with(&src) {
+        return Err(io::Error::other("overlapping migration directories"));
     }
     let marker = target.join(NAME_MIGRATION_MARKER);
-    let source_id = migration_source_id(source);
-    let mut migrated_ids = read_migration_ids(&marker);
-    if migrated_ids.iter().any(|id| *id == source_id) {
-        remove_migrated_source(source);
-        return true;
+    let old = match metadata(&marker)? {
+        Some(_) => fs::read_to_string(&marker)?,
+        None => String::new(),
+    };
+    let id = snapshot_id(&src, &entries);
+    let archive = Path::new(MIGRATION_CONFLICTS_DIR).join(&id);
+    let mut copied = Vec::new();
+    // A recoverable first save is already a profile. Do not mix in legacy
+    // sidecars or let a legacy main file take priority over a pending save.
+    let store = StateStorage::new(target.join("state.enc"));
+    let profile_files = store.candidates();
+    let has_profile = store.has_pending_state();
+    // Markers are receipts, not proof that the current source was migrated.
+    // Keep the live version in place and archive every different incoming version.
+    for (relative, entry) in &entries {
+        let live = target.join(relative);
+        let reserved = relative.starts_with(NAME_MIGRATION_MARKER)
+            || relative.starts_with(MIGRATION_CONFLICTS_DIR)
+            || (has_profile && profile_files.contains(&live) && !live.try_exists()?);
+        let destination = if !reserved && place_entry(source, target, relative, entry)? {
+            target.join(relative)
+        } else {
+            if !ensure_subdir(target, &archive)?
+                || !place_entry(source, &target.join(&archive), relative, entry)?
+            {
+                return Err(io::Error::other("migration conflict backup unavailable"));
+            }
+            target.join(&archive).join(relative)
+        };
+        copied.push((destination, entry));
     }
-    if let Err(_) = fs::create_dir_all(target) {
-        return false;
+    if inventory(source)? != entries {
+        return Err(io::Error::other("legacy data changed while copying"));
     }
-    if !migrated_ids.is_empty() {
-        if !merge_additional_legacy_data(source, target, &source_id) {
-            return false;
+    for (path, entry) in copied {
+        if !matches(&path, entry)? {
+            return Err(io::Error::other("migration destination changed"));
         }
-    } else {
-        backup_conflicting_state(source, target);
-        if copy_tree(source, target).is_err() {
-            return false;
-        }
-        if !copied_tree_matches(source, target) {
-            return false;
-        }
     }
-    migrated_ids.push(source_id);
-    write_migration_ids(&marker, &mut migrated_ids);
-    remove_migrated_source(source);
-    true
-}
-
-fn copy_tree(source: &Path, target: &Path) -> anyhow::Result<()> {
-    for entry in walk_files(source) {
-        let relative = entry.strip_prefix(source).map_err(std::io::Error::other)?;
-        let target_file = target.join(relative);
-        if let Some(parent) = target_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&entry, &target_file)?;
+    if !old.lines().any(|line| line.trim() == id) {
+        let mut ids: Vec<_> = old
+            .lines()
+            .map(str::trim)
+            .filter(|s| is_migration_id(s))
+            .collect();
+        ids.push(&id);
+        write_marker(&marker, &ids.join("\n"))?;
     }
-    // Preserve empty directories.
-    for dir in walk_dirs(source) {
-        let relative = dir.strip_prefix(source).map_err(std::io::Error::other)?;
-        let target_dir = target.join(relative);
-        let _ = fs::create_dir_all(target_dir);
-    }
+    // No implicit cleanup. The untouched source is the recoverable original.
     Ok(())
 }
 
-fn walk_dirs(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                out.push(path.clone());
-                stack.push(path);
-            }
+fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+    let entries = inventory(source)?;
+    fs::create_dir_all(target)?;
+    for (relative, entry) in entries {
+        if !place_entry(source, target, &relative, &entry)? {
+            return Err(io::Error::other("template destination conflict"));
         }
     }
-    out
-}
-
-fn migrate_first_legacy_data(candidates: &[PathBuf], target: &Path) {
-    let marker = target.join(NAME_MIGRATION_MARKER);
-    if marker.is_file() {
-        if let Ok(marker_value) = fs::read_to_string(&marker) {
-            let value = marker_value.trim();
-            if read_migration_ids(&marker).is_empty() && !value.is_empty() {
-                let marker_path = PathBuf::from(value);
-                if let Some(matched) = candidates
-                    .iter()
-                    .find(|c| dunce_normalize(c) == dunce_normalize(&marker_path))
-                {
-                    write_migration_ids(&marker, &mut vec![migration_source_id(matched)]);
-                }
-            }
-        }
-    }
-    for legacy_dir in candidates {
-        migrate_legacy_data(legacy_dir, target);
-    }
+    Ok(())
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -332,41 +282,24 @@ fn env_path(name: &str) -> Option<PathBuf> {
     }
 }
 
-pub fn user_data_dir(app_name: &str) -> PathBuf {
-    let mut bases: Vec<PathBuf> = Vec::new();
+fn user_bases() -> Vec<PathBuf> {
+    let mut bases = Vec::new();
     for name in ["LOCALAPPDATA", "APPDATA"] {
-        if let Some(p) = env_path(name) {
-            if !bases.contains(&p) {
-                bases.push(p);
+        if let Some(base) = env_path(name) {
+            if !bases.contains(&base) {
+                bases.push(base);
             }
         }
     }
-    if !bases.is_empty() {
-        let target_dir = bases[0].join(app_name).join("data");
-        let legacy_roots: Vec<PathBuf> = bases
-            .iter()
-            .flat_map(|base| {
-                LEGACY_APP_NAMES
-                    .iter()
-                    .map(move |name| base.join(name))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let data_roots: Vec<PathBuf> = legacy_roots.iter().map(|r| r.join("data")).collect();
-        migrate_first_legacy_data(&data_roots, &target_dir);
-        for legacy_root in &legacy_roots {
-            cleanup_legacy_app_root(legacy_root, &target_dir);
-        }
-        return target_dir;
-    }
-    let home = home_dir();
-    let target_dir = home.join(format!(".{app_name}")).join("data");
-    let data_roots: Vec<PathBuf> = LEGACY_APP_NAMES
-        .iter()
-        .map(|name| home.join(format!(".{name}")).join("data"))
-        .collect();
-    migrate_first_legacy_data(&data_roots, &target_dir);
-    target_dir
+    bases
+}
+
+pub fn user_data_dir(app_name: &str) -> PathBuf {
+    user_bases()
+        .first()
+        .map(|base| base.join(app_name))
+        .unwrap_or_else(|| home_dir().join(format!(".{app_name}")))
+        .join("data")
 }
 
 fn home_dir() -> PathBuf {
@@ -382,44 +315,60 @@ pub fn portable_marker_present(base_dir: &Path) -> bool {
         .any(|name| base_dir.join(name).is_file())
 }
 
-/// Portable-mode migration: legacy roots sitting next to the install base.
-pub fn migrate_legacy_roots_near(base_dir: &Path, install_data: &Path) {
-    let parent = base_dir.parent().unwrap_or(base_dir);
-    let legacy_roots: Vec<PathBuf> = LEGACY_APP_NAMES
-        .iter()
-        .map(|name| parent.join(name))
-        .collect();
-    let data_roots: Vec<PathBuf> = legacy_roots.iter().map(|r| r.join("data")).collect();
-    migrate_first_legacy_data(&data_roots, install_data);
-    for legacy_root in &legacy_roots {
-        cleanup_legacy_app_root(legacy_root, install_data);
+fn migrate_from(base: &Path, hidden: bool, target: &Path) -> io::Result<()> {
+    for name in LEGACY_APP_NAMES {
+        let root = if hidden {
+            base.join(format!(".{name}"))
+        } else {
+            base.join(name)
+        };
+        if metadata(&root)?.is_some() {
+            migrate_legacy_data(&root.join("data"), target)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn migrate_legacy_roots_near(base_dir: &Path, install_data: &Path) -> io::Result<()> {
+    migrate_from(base_dir.parent().unwrap_or(base_dir), false, install_data)
+}
+
+/// Path resolution never probes writability, migrates or seeds data.
+pub fn resolve_data_dir(base_dir: &Path, install_data_dir: &Path, app_name: &str) -> PathBuf {
+    if portable_marker_present(base_dir) {
+        install_data_dir.to_path_buf()
+    } else {
+        user_data_dir(app_name)
     }
 }
 
-pub fn resolve_data_dir(base_dir: &Path, install_data_dir: &Path, app_name: &str) -> PathBuf {
-    if portable_marker_present(base_dir) && is_writable(install_data_dir) {
-        let legacy_roots: Vec<PathBuf> = LEGACY_APP_NAMES
-            .iter()
-            .map(|name| {
-                base_dir
-                    .parent()
-                    .unwrap_or(base_dir)
-                    .join(name)
-            })
-            .collect();
-        let data_roots: Vec<PathBuf> = legacy_roots.iter().map(|r| r.join("data")).collect();
-        migrate_first_legacy_data(&data_roots, install_data_dir);
-        for legacy_root in &legacy_roots {
-            cleanup_legacy_app_root(legacy_root, install_data_dir);
-        }
-        return install_data_dir.to_path_buf();
+/// Run explicitly at startup. Failure must not silently select a fresh profile.
+pub fn prepare_data_dir(base: &Path, install_data: &Path, app_name: &str) -> io::Result<PathBuf> {
+    let target = resolve_data_dir(base, install_data, app_name);
+    if !is_writable(&target) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "profile directory not writable",
+        ));
     }
-    user_data_dir(app_name)
+    if target == install_data {
+        migrate_legacy_roots_near(base, &target)?;
+    } else {
+        let bases = user_bases();
+        if bases.is_empty() {
+            migrate_from(&home_dir(), true, &target)?;
+        }
+        for base in bases {
+            migrate_from(&base, false, &target)?;
+        }
+        seed_user_data(install_data, &target).map_err(|e| io::Error::other(e.to_string()))?;
+    }
+    Ok(target)
 }
 
 /// Seed a fresh user data dir from the packaged templates (`seed_user_data`).
 pub fn seed_user_data(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    if src == dst || !src.exists() {
+    if src == dst || !src.try_exists()? {
         return Ok(());
     }
     fs::create_dir_all(dst)?;
@@ -437,8 +386,13 @@ pub fn seed_user_data(src: &Path, dst: &Path) -> anyhow::Result<()> {
         if !source.is_file() {
             continue;
         }
-        if !target.exists() {
-            let _ = fs::copy(&source, &target);
+        if name == "state.enc" && StateStorage::new(target.clone()).has_pending_state() {
+            continue;
+        }
+        if !target.try_exists()?
+            && !place_entry(src, dst, Path::new(name), &Entry::File(digest(&source)?))?
+        {
+            return Err(io::Error::other("seed destination conflict").into());
         }
     }
     Ok(())
@@ -450,10 +404,9 @@ fn refresh_pristine_singbox_default(src: &Path, dst: &Path) {
     if !source.is_file() || !target.is_file() {
         return;
     }
-    let (Ok(source_payload), Ok(target_payload)) = (
-        fs::read_to_string(&source),
-        fs::read_to_string(&target),
-    ) else {
+    let (Ok(source_payload), Ok(target_payload)) =
+        (fs::read_to_string(&source), fs::read_to_string(&target))
+    else {
         return;
     };
     let (Ok(source_json), Ok(target_json)) = (
@@ -481,7 +434,10 @@ fn refresh_pristine_singbox_default(src: &Path, dst: &Path) {
     }
     // Compare the target against a legacy-shaped copy of the packaged file.
     let mut legacy_json = source_json.clone();
-    if let Some(inbounds) = legacy_json.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+    if let Some(inbounds) = legacy_json
+        .get_mut("inbounds")
+        .and_then(|v| v.as_array_mut())
+    {
         if let Some(legacy_tun) = inbounds.iter_mut().find(|item| {
             item.get("type")
                 .and_then(|t| t.as_str())
@@ -528,5 +484,96 @@ mod tests {
         let id = migration_source_id(Path::new(r"C:\Program Files\Lumen"));
         assert_eq!(id.len(), 64);
         assert!(is_migration_id(&id));
+    }
+
+    #[test]
+    fn resolves_without_migration_and_rechecks_each_legacy_version() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let base = sandbox.path().join("Lumen");
+        let target = base.join("data");
+        let source = sandbox.path().join(LEGACY_APP_NAMES[0]).join("data");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("portable.txt"), "").unwrap();
+        fs::create_dir_all(source.join("empty")).unwrap();
+        let old = source.join("state.enc");
+        fs::write(&old, "first").unwrap();
+        assert_eq!(resolve_data_dir(&base, &target, "Lumen"), target);
+        assert!(!target.exists());
+        prepare_data_dir(&base, &target, "Lumen").unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap(), "first");
+        assert!(target.join("empty").is_dir());
+        let live = target.join("state.enc");
+        fs::write(&live, "current").unwrap();
+        for version in ["second", "third", "third"] {
+            fs::write(&old, version).unwrap();
+            prepare_data_dir(&base, &target, "Lumen").unwrap();
+            assert_eq!(fs::read_to_string(&old).unwrap(), version);
+            assert_eq!(fs::read_to_string(&live).unwrap(), "current");
+        }
+        let mut saved: Vec<_> = fs::read_dir(target.join(MIGRATION_CONFLICTS_DIR))
+            .unwrap()
+            .map(|dir| fs::read_to_string(dir.unwrap().path().join("state.enc")).unwrap())
+            .collect();
+        saved.sort();
+        assert_eq!(saved, ["second", "third"]);
+    }
+
+    #[test]
+    fn startup_never_seeds_over_an_interrupted_first_save() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let source = sandbox.path().join("old");
+        let target = sandbox.path().join("live");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("state.enc"), "old").unwrap();
+        for name in [".state.enc.tmp", ".state.enc.migration.tmp"] {
+            let pending = target.join(name);
+            fs::write(&pending, "new").unwrap();
+            migrate_legacy_data(&source, &target).unwrap();
+            seed_user_data(&source, &target).unwrap();
+            assert!(!target.join("state.enc").exists());
+            assert_eq!(fs::read_to_string(&pending).unwrap(), "new");
+            fs::remove_file(pending).unwrap();
+        }
+    }
+
+    #[test]
+    fn inventory_denied_subdirectory_is_not_silently_skipped() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let nested = sandbox.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let err = inventory_with(sandbox.path(), |dir| {
+            if dir == nested {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            fs::read_dir(dir)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn marker_or_conflict_failure_keeps_originals_and_prior_receipt() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let src = sandbox.path().join("old");
+        let dst = sandbox.path().join("new");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("state.enc"), "incoming").unwrap();
+        fs::write(dst.join("state.enc"), "live").unwrap();
+        let marker = dst.join(NAME_MIGRATION_MARKER);
+        fs::create_dir(&marker).unwrap();
+        assert!(migrate_legacy_data(&src, &dst).is_err());
+        fs::remove_dir(&marker).unwrap();
+        let legacy = migration_source_id(&src);
+        fs::write(&marker, &legacy).unwrap();
+        fs::write(dst.join(MIGRATION_CONFLICTS_DIR), "occupied").unwrap();
+        assert!(migrate_legacy_data(&src, &dst).is_err());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), legacy);
+        assert_eq!(
+            fs::read_to_string(src.join("state.enc")).unwrap(),
+            "incoming"
+        );
+        assert_eq!(fs::read_to_string(dst.join("state.enc")).unwrap(), "live");
     }
 }

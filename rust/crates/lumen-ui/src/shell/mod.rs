@@ -141,6 +141,21 @@ pub fn run() -> i32 {
             }
         };
 
+    if let Err(error) = lumen_core::constants::prepare_data_dir() {
+        eprintln!("Lumen: profile preparation failed: {error}");
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+            use windows::core::w;
+            let _ = MessageBoxW(
+                None,
+                w!("Не удалось подготовить профиль. Проверьте права на папку данных и доступность файлов прежней установки. Чтобы не открыть пустой профиль, запуск остановлен."),
+                w!("Lumen"),
+                MB_ICONERROR,
+            );
+        }
+        return 1;
+    }
     let diagnostics = startup_diagnostics::StartupDiagnostics::install(
         &lumen_core::constants::log_dir(),
     );

@@ -89,22 +89,22 @@ fn install_data_dir() -> PathBuf {
     base_dir().join("data")
 }
 
-/// Resolve the writable user data directory (portable marker or `%LOCALAPPDATA%`),
-/// running the legacy brand-name migration exactly like `data_paths.py`.
+/// Resolve paths only. Reading a path must never move, seed or delete a profile.
 pub fn init_data_dir() -> &'static PathBuf {
-    DATA_DIR.get_or_init(|| {
-        let base = base_dir().clone();
-        let install = install_data_dir();
-        if crate::paths::portable_marker_present(&base)
-            && crate::paths::is_writable(&install)
-        {
-            crate::paths::migrate_legacy_roots_near(&base, &install);
-            return install;
-        }
-        let dir = crate::paths::user_data_dir(APP_NAME);
-        let _ = crate::paths::seed_user_data(&install, &dir);
-        dir
-    })
+    DATA_DIR.get_or_init(|| crate::paths::resolve_data_dir(base_dir(), &install_data_dir(), APP_NAME))
+}
+
+/// Explicit primary-instance startup step, never called by probes or helpers.
+pub fn prepare_data_dir() -> std::io::Result<()> {
+    let target = init_data_dir();
+    if *target != crate::paths::resolve_data_dir(base_dir(), &install_data_dir(), APP_NAME) {
+        return Err(std::io::Error::other("profile directory changed during startup"));
+    }
+    let prepared = crate::paths::prepare_data_dir(base_dir(), &install_data_dir(), APP_NAME)?;
+    if *target != prepared {
+        return Err(std::io::Error::other("unexpected profile migration target"));
+    }
+    Ok(())
 }
 
 pub fn data_dir() -> &'static PathBuf {
