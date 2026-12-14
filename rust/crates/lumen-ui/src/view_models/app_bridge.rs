@@ -2748,6 +2748,8 @@ impl AppBridge {
             settings.release_channel = normalized.to_string();
             controller.update_settings(settings);
         }
+        // The SettingsChanged event is delivered on the following frame.
+        self.settings_cached.release_channel = normalized.to_owned();
         self.check_app_update();
     }
 
@@ -3718,14 +3720,7 @@ impl AppBridge {
 
     /// Python `releaseChannel`.
     pub fn release_channel(&self) -> String {
-        let value = self
-            .controller
-            .lock()
-            .state
-            .settings
-            .release_channel
-            .trim()
-            .to_lowercase();
+        let value = self.settings_cached.release_channel.trim().to_lowercase();
         if matches!(
             value.as_str(),
             "prerelease" | "pre-release" | "pre" | "beta" | "nightly"
@@ -6851,17 +6846,7 @@ impl AppBridge {
     }
 
     pub fn profile_loaded(&self) -> bool {
-        let key = "profile_loaded".to_string();
-        if !self.controller_free() {
-            return self.cached_read(&key).unwrap_or_else(|| true);
-        }
-        let value = self.profile_loaded_now();
-        self.remember_read(key, value.clone());
-        value
-    }
-
-    fn profile_loaded_now(&self) -> bool {
-        self.controller.lock().profile_loaded()
+        self.loaded_cached
     }
 
     pub fn ui_backdrop_available(&self) -> bool {
@@ -7471,6 +7456,7 @@ mod file_import_tests {
 #[cfg(test)]
 mod audit_bridge_tests {
     use super::*;
+    use std::time::Instant;
 
     fn isolated_bridge() -> (AppBridge, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
@@ -7507,6 +7493,45 @@ mod audit_bridge_tests {
         let completions = bridge.take_events().into_iter()
             .filter(|event| matches!(event, UiEvent::AppUpdateState(v) if v["phase"] == "uptodate")).count();
         assert_eq!(completions, 1);
+    }
+
+    #[test]
+    fn frame_reads_use_the_snapshot_under_a_contended_owner_lock() {
+        let (mut bridge, _root) = isolated_bridge();
+        bridge.controller.lock().state.settings.release_channel = "beta".into();
+        bridge.push_initial_snapshot();
+        let controller = bridge.controller();
+        let (signal, wait) = std::sync::mpsc::sync_channel(0);
+        let (request, work) = std::sync::mpsc::sync_channel(0);
+        let background = std::thread::spawn(move || {
+            while work.recv().is_ok() {
+                let _guard = controller.lock();
+                if signal.send(()).is_err() { break; }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        });
+        let mut current = Vec::new();
+        let mut previous = Vec::new();
+        for _ in 0..40 {
+            request.send(()).unwrap();
+            wait.recv().unwrap();
+            let started = Instant::now();
+            assert_eq!(bridge.release_channel(), "prerelease");
+            std::hint::black_box(bridge.xray_release_channel());
+            assert!(!bridge.profile_loaded());
+            current.push(started.elapsed().as_nanos());
+            // Same held lock as the old per-frame channel getter.
+            let started = Instant::now();
+            std::hint::black_box(bridge.controller.lock().state.settings.release_channel.clone());
+            previous.push(started.elapsed().as_nanos());
+        }
+        drop(request);
+        background.join().unwrap();
+        previous.sort_unstable();
+        current.sort_unstable();
+        eprintln!("synthetic reads, ns: lock p50={} p95={}, snapshot p50={} p95={}",
+            previous[19], previous[37], current[19], current[37]);
+        assert!(current[19] < previous[19]);
     }
 }
 

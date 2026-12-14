@@ -2388,6 +2388,14 @@ impl AppController {
     /// Runs the recurring subscription refresh when it is due (`Some(now)`),
     /// or the one-shot startup refresh (`None`).
     fn refresh_subscriptions_automatically(&mut self, due_at: Option<Instant>) {
+        if let Some(now) = due_at
+            && self.subscriptions.auto_refresh_deadline().is_none_or(|deadline| deadline > now)
+        {
+            return;
+        }
+        if self.state.settings.subscription_auto_update_minutes <= 0 {
+            return;
+        }
         let proxy_url = if self.connected {
             self.get_effective_http_proxy_url()
         } else {
