@@ -1,0 +1,16 @@
+    # The registered installer owns its own transaction. Do not copy data,
+    # redirect a launch based on a later registry lookup, or stop services.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Installation requires administrator privileges'
+    }
+    $setupLog = Join-Path $tempDir ('setup-' + [guid]::NewGuid().ToString('N') + '.log')
+    $installDirArg = '/DIR="' + $appDir + '"'
+    $logArg = '/LOG="' + $setupLog + '"'
+    $installerArgs = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS','/RESTARTEXITCODE=3010',$installDirArg,$logArg)
+    $install = Start-Process -FilePath $setupPath -ArgumentList $installerArgs -Wait -PassThru -ErrorAction Stop
+    if ($install.ExitCode -ne 0) { throw ('Installer returned ' + $install.ExitCode) }
+    Assert-LumenPath $exePath $false
+    Test-LumenReadiness $exePath $appDir
+    $cleanup += $setupLog

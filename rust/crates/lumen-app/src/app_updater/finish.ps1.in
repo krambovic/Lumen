@@ -1,0 +1,79 @@
+    # A running process is not proof of a functioning window. Only the new
+    # primary instance can confirm completion of its first real UI frame.
+    $nonce = [guid]::NewGuid().ToString('N')
+    $ready = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, ('Local\Lumen.UpdateReady.' + $nonce))
+    $launchArgs = @('--relaunched', ('--update-ready=' + $nonce))
+    $started = Start-Process -FilePath $exePath -ArgumentList $launchArgs -WorkingDirectory $appDir -PassThru -ErrorAction Stop
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $ready.WaitOne(100)) {
+        if ($started.HasExited) { throw ('Updated application exited: ' + $started.ExitCode) }
+        if ($clock.Elapsed.TotalSeconds -ge 60) { throw 'Application did not confirm window readiness; keeping backups' }
+    }
+    if ($started.HasExited) { throw ('Updated application exited: ' + $started.ExitCode) }
+    $completed = $true
+}
+catch {
+    $failure = $_
+    # Inspect the actual backup even if Replace itself failed midway. Recover
+    # the complete set in reverse order. Never overwrite a third version.
+    # Never replace images under a still-running instance or kill it. If
+    # confirmation timed out, retain the whole recovery set for inspection.
+    $canRestore = ($null -eq $started -or $started.HasExited)
+    $restored = $oldAppVerified -and $canRestore
+    for ($i = $work.Count - 1; $i -ge 0 -and $canRestore; $i--) {
+        $item = $work[$i]
+        try {
+            if ($item.Attempted -and [IO.File]::Exists($item.Backup)) {
+                Assert-LumenHash $item.Backup $runningHash
+                if ([IO.File]::Exists($item.Live)) {
+                    Assert-LumenHash $item.Live $newHash
+                    [IO.File]::Replace($item.Backup, $item.Live, $item.Rejected, $false)
+                } else {
+                    [IO.File]::Move($item.Backup, $item.Live)
+                }
+            }
+            Assert-LumenHash $item.Live $runningHash
+        } catch { $restored = $false }
+    }
+    # Keep recovery files and diagnostics if there is any doubt. Do not start
+    # a failed new version just because a file called Lumen.exe exists.
+    if ($restored) {
+        try {
+            Assert-LumenHash $exePath $runningHash
+            Start-Process -FilePath $exePath -ArgumentList '--relaunched' -WorkingDirectory $appDir -ErrorAction Stop | Out-Null
+        } catch { $restored = $false }
+    }
+    if ($package) {
+        $errorLog = Join-Path $tempDir 'update_error.log'
+        $message = 'Old application restarted: ' + $restored + [Environment]::NewLine + ($failure | Out-String)
+        $log = [IO.File]::Open($errorLog, 'CreateNew', 'Write', 'None')
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($message)
+            $log.Write($bytes, 0, $bytes.Length)
+        } finally { $log.Dispose() }
+    }
+    throw $failure
+}
+finally {
+    if ($ready) { $ready.Dispose() }
+    if ($package) { $package.Dispose() }
+}
+
+# Cleanup is not part of the transaction. Only touch the exact files we
+# created; Directory.Delete(path, false) leaves any unexpected content intact.
+if ($completed) {
+    foreach ($item in $work) {
+        try {
+            Assert-LumenHash $item.Backup $runningHash
+            [IO.File]::Delete($item.Backup)
+        } catch {}
+    }
+    if ($stage) { try { [IO.Directory]::Delete($stage, $false) } catch {} }
+    foreach ($path in ($cleanup + @($setupPath, $PSCommandPath))) {
+        try {
+            Assert-LumenPath $path $false
+            [IO.File]::Delete($path)
+        } catch {}
+    }
+    try { [IO.Directory]::Delete($tempDir, $false) } catch {}
+}

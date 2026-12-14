@@ -1,0 +1,67 @@
+# Join only to the two roots identified by the running application.
+# Never infer ownership from a process name or a directory substring.
+function Assert-LumenPath([string]$path, [bool]$directory) {
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if ($item.PSIsContainer -ne $directory -or
+        -not [StringComparer]::OrdinalIgnoreCase.Equals($item.FullName, [IO.Path]::GetFullPath($path))) {
+        throw 'Unexpected update path'
+    }
+    while ($null -ne $item) {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Cannot update through a linked path'
+        }
+        if ($item -is [IO.DirectoryInfo]) { $item = $item.Parent } else { $item = $item.Directory }
+    }
+}
+
+function Assert-LumenHash([string]$path, [string]$digest) {
+    Assert-LumenPath $path $false
+    if ($digest -notmatch '^[a-fA-F0-9]{64}$' -or
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $digest) {
+        throw 'Unexpected application file hash'
+    }
+}
+
+function Test-LumenReadiness([string]$file, [string]$directory) {
+    foreach ($flag in @('--version-file','--startup-probe-file')) {
+        $marker = Join-Path $tempDir ([guid]::NewGuid().ToString('N') + '.txt')
+        if (Test-Path -LiteralPath $marker) { throw 'Probe marker already exists' }
+        $arguments = $flag + ' "' + $marker + '"'
+        $probe = Start-Process -FilePath $file -ArgumentList $arguments -WorkingDirectory $directory -WindowStyle Hidden -PassThru -ErrorAction Stop
+        if (-not $probe.WaitForExit(30000)) { throw ('Timed out: ' + $flag) }
+        if ($probe.ExitCode -ne 0) { throw ('Application failed ' + $flag + ': ' + $probe.ExitCode) }
+        Assert-LumenPath $marker $false
+        $reported = [IO.File]::ReadAllText($marker).Trim().TrimStart('v')
+        if ($reported -cne $expectedVersion.TrimStart('v')) { throw 'Unexpected application version' }
+        [IO.File]::Delete($marker)
+    }
+}
+
+$exePath = Join-Path $appDir 'Lumen.exe'
+$oldAppVerified = $false
+$completed = $false
+$ready = $null
+$started = $null
+$work = @()
+$cleanup = @()
+$stage = $null
+$package = $null
+try {
+    Assert-LumenPath $tempDir $true
+    Assert-LumenPath $appDir $true
+    Assert-LumenPath $setupPath $false
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetDirectoryName($setupPath), $tempDir) -or
+        -not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetDirectoryName($PSCommandPath), $tempDir)) {
+        throw 'Unexpected update working directory'
+    }
+    # Keep the verified package open read-only through installation.
+    $package = [IO.File]::Open($setupPath, 'Open', 'Read', 'Read')
+    if ($expectedHash -notmatch '^[a-fA-F0-9]{64}$' -or
+        (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash -ine $expectedHash) {
+        throw 'Update payload failed SHA-256 verification'
+    }
+    if ([string]::IsNullOrWhiteSpace($expectedVersion.TrimStart('v'))) { throw 'Missing update version' }
+    $parent = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
+    if ($parent -and -not $parent.WaitForExit(60000)) { throw 'Application did not close' }
+    Assert-LumenHash $exePath $runningHash
+    $oldAppVerified = $true

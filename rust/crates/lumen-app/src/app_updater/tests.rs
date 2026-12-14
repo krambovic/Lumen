@@ -238,16 +238,11 @@ fn portable_marker_detection() -> anyhow::Result<()> {
 fn target_dir_rules() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
 
-    // A portable build inside a legacy-named directory moves next to it while
-    // the renamed target is free. Its parent is canonicalized, so it can
-    // differ from the spelling of TEMP (for example, a Windows 8.3 alias).
+    // Even legacy-named portable roots stay put; a neighbour is not evidence
+    // of an application's ownership of user files.
     let legacy = root.path().join("Lumen KVN");
     std::fs::create_dir(&legacy)?;
-    assert_eq!(
-        target_app_dir_in(&legacy, true),
-        resolve_noverbatim(root.path()).join("Lumen")
-    );
-    // Once the renamed directory exists, the portable build stays in place.
+    assert_eq!(target_app_dir_in(&legacy, true), legacy);
     std::fs::create_dir(root.path().join("Lumen"))?;
     assert_eq!(target_app_dir_in(&legacy, true), legacy);
 
@@ -280,48 +275,110 @@ fn target_dir_rules() -> anyhow::Result<()> {
 fn script_context(portable: bool) -> UpdateScriptContext {
     UpdateScriptContext {
         pid: 4242,
-        setup_path: PathBuf::from(r"C:\Temp\lumen_update_1\Lumen-Setup-windows-x64.exe"),
-        current_app_dir: PathBuf::from(r"C:\Program Files\Lumen"),
-        app_dir: PathBuf::from(r"C:\Program Files\Lumen"),
+        setup_path: PathBuf::from(r"C:\Temp\lumen_update_1").join(default_asset_name(portable)),
+        current_app_dir: PathBuf::from(r"C:\Program Files\Lumen's test"),
         temp_dir: PathBuf::from(r"C:\Temp\lumen_update_1"),
         expected_version: "2.2.0".into(),
         expected_hash: "a".repeat(64),
-        portable,
+        running_hash: "b".repeat(64),
+        portable: portable.then(|| PortablePlan {
+            exe_hash: "c".repeat(64),
+            replace_bridge: true,
+        }),
+    }
+}
+
+#[test]
+fn update_scripts_require_matching_registration_for_installed_builds() -> anyhow::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let installed = parent.path().join("Lumen");
+    let neighbour = parent.path().join("Lumen Other");
+    for dir in [&installed, &neighbour] {
+        std::fs::create_dir(dir)?;
+        std::fs::write(dir.join("Lumen.exe"), "old")?;
+        std::fs::write(dir.join("extra.txt"), "preserve")?;
+    }
+    let exe = installed.join("Lumen.exe");
+    assert!(validate_installation(&installed, &exe, false, Some(&installed)).is_ok());
+    assert!(validate_installation(&installed, &exe, false, Some(&neighbour)).is_err());
+    assert!(validate_installation(&installed, &exe, false, None).is_err());
+    assert!(validate_installation(&installed, &exe, true, None).is_err());
+    assert!(validate_installation(
+        &installed, &neighbour.join("Lumen.exe"), false, Some(&installed)
+    ).is_err());
+    for dir in [&installed, &neighbour] {
+        assert_eq!(std::fs::read_to_string(dir.join("extra.txt"))?, "preserve");
+        assert_eq!(std::fs::read_to_string(dir.join("Lumen.exe"))?, "old");
+    }
+    Ok(())
+}
+
+#[test]
+fn update_scripts_never_manage_services_or_remove_user_files() {
+    for portable in [true, false] {
+        let script = build_update_script(&script_context(portable));
+        assert!(script.starts_with("$ErrorActionPreference = 'Stop'\r\n$pidToWait = 4242"));
+        assert!(script.contains(r"$appDir = 'C:\Program Files\Lumen''s test'"));
+        assert!(script.ends_with("\r\n"));
+        assert!(!script.replace("\r\n", "").contains('\n'));
+        for forbidden in [
+            "Get-ChildItem", "Remove-Item", "-Recurse", "Copy-Item", "Stop-Process",
+            "sc.exe", "Get-ItemProperty", ".Contains(", "/FORCECLOSEAPPLICATIONS",
+            "Stop-Service", "Remove-Service", "ImagePath", "InstallLocation", "Lumen KVN",
+            "$currentDataDir", "$bundledDataDir", "$legacyRootProgram",
+        ] {
+            assert!(!script.contains(forbidden), "{forbidden}");
+        }
+        let hash = script.find("Get-FileHash -LiteralPath $setupPath -Algorithm SHA256").unwrap();
+        assert!(hash < script.find("$parent = Get-Process").unwrap());
+        assert!(hash < script.find("Assert-LumenHash $exePath $runningHash").unwrap());
+        assert!(script.contains("::ReparsePoint"));
+        assert!(script.contains("--version-file"));
+        assert!(script.contains("--startup-probe-file"));
+        assert!(script.contains("$probe.WaitForExit(30000)"));
+        assert!(script.contains("$probe.ExitCode -ne 0"));
+        assert!(script.contains("$reported -cne $expectedVersion"));
+        assert!(script.contains("'--relaunched'"));
+        assert!(script.contains(r"Local\Lumen.UpdateReady."));
+        assert!(script.contains("'--update-ready='"));
+        assert!(script.contains("$clock.Elapsed.TotalSeconds -ge 60"));
+        assert!(script.contains("$canRestore = ($null -eq $started -or $started.HasExited)"));
     }
 }
 
 #[test]
 fn installed_update_script_waits_for_the_version_probe() {
     let script = build_update_script(&script_context(false));
-    assert!(script.starts_with("$ErrorActionPreference = 'Stop'\r\n$pidToWait = 4242"));
-    assert!(script.contains(r"$setupPath = 'C:\Temp\lumen_update_1\Lumen-Setup-windows-x64.exe'"));
-    assert!(script.contains("Get-FileHash -LiteralPath $setupPath -Algorithm SHA256"));
-    assert!(script.contains("a".repeat(64).as_str()));
-    assert!(script.contains(r#"('--version-file "' + $versionFile + '"')"#));
-    assert!(script.contains("-WindowStyle Hidden -Wait -PassThru"));
-    assert!(script.contains("$versionProbeExitCode = $versionProbe.ExitCode"));
-    assert!(!script.contains("Start-Process -FilePath $exePath -ArgumentList '--version-file',$versionFile"));
-    assert!(!script.contains("continuing because installer finished successfully"));
-    assert!(script
-        .contains(r#"$installDirArg = '/DIR="' + $appDir + '"'"#));
+    assert!(script.contains(r#"$installDirArg = '/DIR="' + $appDir + '"'"#));
     assert!(script.contains("IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"));
-    assert!(script.contains("Remove-LumenDrivers $ownedRoots"));
-    assert!(script.contains(r"foreach ($uk in $uninstallKeys)"));
-    assert!(script.ends_with("\r\n"));
+    assert!(script.contains("/NOCLOSEAPPLICATIONS"));
+    assert!(script.contains("/NORESTARTAPPLICATIONS"));
+    let install = script.find("Start-Process -FilePath $setupPath").unwrap();
+    let probe = script.find("Test-LumenReadiness $exePath $appDir").unwrap();
+    assert!(script.find("Update payload failed SHA-256").unwrap() < install);
+    assert!(install < probe && probe < script.find("$started = Start-Process").unwrap());
 }
 
 #[test]
-fn portable_update_script_preserves_the_profile_and_refreshes_bundled_data() {
+fn portable_update_script_verifies_staging_and_keeps_backups_until_start() {
     let script = build_update_script(&script_context(true));
-    assert!(script.contains(
-        "if (-not (Test-Path -LiteralPath $fallbackExe)) { $fallbackExe = Join-Path $currentAppDir 'LumenKVN.exe' }"
-    ));
-    assert!(script.contains("Expand-Archive -LiteralPath $setupPath -DestinationPath $tempExtractDir -Force"));
-    assert!(script.contains("-ne 'data' -and $name -ne 'portable.txt' -and $name -ne 'portable'"));
-    assert!(script.contains("Copy-Item -LiteralPath $bundledDataDir -Destination $appDir -Recurse -Force -ErrorAction Stop"));
-    assert!(script.contains("if ($_.Name -ine 'data') {"));
-    assert!(!script.contains("$setupLog"));
-    assert!(script.ends_with("\r\n"));
+    let position = |value: &str| script.find(value).unwrap_or_else(|| panic!("{value}"));
+    assert!(!script.contains("Expand-Archive"));
+    assert!(!script.contains("$installerArgs"));
+    let ready = position("Test-LumenReadiness ($work[0].Next) $stage");
+    let replace = position("[IO.File]::Replace($item.Next, $item.Live, $item.Backup");
+    let started = position("$started = Start-Process");
+    let rollback = position("[IO.File]::Replace($item.Backup, $item.Live, $item.Rejected");
+    assert!(position("Assert-LumenHash $candidate $newHash") < ready);
+    assert!(ready < replace && replace < started);
+    assert!(position("$item.Attempted = $true") < replace);
+    assert!(position("Assert-LumenHash $item.Live $runningHash") < replace);
+    assert!(position("Assert-LumenHash $item.Backup $runningHash") < started);
+    let confirmed = position("$ready.WaitOne(100)");
+    assert!(started < confirmed && confirmed < position("$completed = $true"));
+    assert!(position("for ($i = $work.Count - 1;") < rollback);
+    assert!(rollback < position("if ($restored)"));
+    assert!(position("if ($completed)") < position("[IO.File]::Delete($item.Backup)"));
 }
 
 #[tokio::test]
@@ -336,8 +393,12 @@ async fn staged_script_reverifies_the_installer_hash() -> anyhow::Result<()> {
     staged_update.asset_name = "Lumen-Setup-windows-x64.exe".into();
 
     let (events, mut receiver) = mpsc::unbounded_channel();
-    let (script, expected_hash) =
-        verify_and_stage_script(directory.path(), &setup_path, &staged_update, false, &events).await?;
+    let current = tempfile::tempdir()?;
+    std::fs::write(current.path().join("Lumen.exe"), b"previous executable")?;
+    let (script, expected_hash) = verify_and_stage_in(
+        directory.path(), &setup_path, &staged_update, false, &events,
+        || Ok(current.path().to_path_buf()),
+    )?;
     assert_eq!(expected_hash, digest);
 
     let raw = std::fs::read(&script)?;
@@ -345,9 +406,10 @@ async fn staged_script_reverifies_the_installer_hash() -> anyhow::Result<()> {
     let text = String::from_utf8(raw[3..].to_vec())?;
     assert!(text.contains("Get-FileHash -LiteralPath $setupPath -Algorithm SHA256"));
     assert!(text.contains(&digest));
-    assert!(text.contains(r#"('--version-file "' + $versionFile + '"')"#));
-    assert!(text.contains("-WindowStyle Hidden -Wait -PassThru"));
-    assert!(!text.contains("continuing because installer finished successfully"));
+    assert!(text.contains("--version-file"));
+    assert!(text.contains("--startup-probe-file"));
+    assert!(text.contains("$probe.WaitForExit(30000)"));
+    assert!(text.contains(&sha256_file(&current.path().join("Lumen.exe"))?));
     assert_eq!(
         drain(&mut receiver),
         vec![
@@ -610,263 +672,4 @@ fn non_elevated_launch_spawns_a_hidden_powershell_child() -> anyhow::Result<()> 
     std::fs::write(&script, "exit 0\r\n")?;
     assert!(launch_update_script(&script, false)?);
     Ok(())
-}
-
-const PORTABLE_REFERENCE: &str = concat!(
-    "$ErrorActionPreference = 'Stop'\r\n",
-    "$pidToWait = 4242\r\n",
-    "$setupPath = 'C:\\Temp\\lumen_update_1\\Lumen-Setup-windows-x64.exe'\r\n",
-    "$currentAppDir = 'C:\\Program Files\\Lumen'\r\n",
-    "$appDir = 'C:\\Program Files\\Lumen'\r\n",
-    "$exePath = 'C:\\Program Files\\Lumen\\Lumen.exe'\r\n",
-    "$fallbackExe = Join-Path $currentAppDir 'Lumen.exe'\r\n",
-    "if (-not (Test-Path -LiteralPath $fallbackExe)) { $fallbackExe = Join-Path $currentAppDir 'LumenKVN.exe' }\r\n",
-    "$tempDir = 'C:\\Temp\\lumen_update_1'\r\n",
-    "$expectedVersion = '2.2.0'\r\n",
-    "$expectedHash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\r\n",
-    "$logDir = Join-Path (Join-Path $appDir 'data') 'logs'\r\n",
-    "$runtimeDir = Join-Path (Join-Path $appDir 'data') 'runtime'\r\n",
-    "$errorLog = Join-Path $logDir 'update_error.log'\r\n",
-    "for ($i = 0; $i -lt 120; $i++) {\r\n",
-    "    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }\r\n",
-    "    Start-Sleep -Milliseconds 500\r\n",
-    "}\r\n",
-    "$proc = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue\r\n",
-    "if ($proc) { Stop-Process -Id $pidToWait -Force }\r\n",
-    "$ownedRoots = @($appDir, $currentAppDir) | Where-Object { $_ } | ForEach-Object { $_.ToLower() }\r\n",
-    "function Stop-LumenProcesses([string[]]$roots) {\r\n",
-    "    $names = @('Lumen','LumenKVN','Lumen-qml','LumenKVN-qml','xray','sing-box','singbox','winws','winws2','tun2socks','warp-svc')\r\n",
-    "    foreach ($candidate in (Get-Process -Name $names -ErrorAction SilentlyContinue)) {\r\n",
-    "        if (-not $candidate.Path) { continue }\r\n",
-    "        foreach ($root in $roots) {\r\n",
-    "            if ($candidate.Path.StartsWith(($root.TrimEnd('\\') + '\\'), [StringComparison]::OrdinalIgnoreCase)) {\r\n",
-    "                Stop-Process -InputObject $candidate -Force -ErrorAction SilentlyContinue\r\n",
-    "                break\r\n",
-    "            }\r\n",
-    "        }\r\n",
-    "    }\r\n",
-    "}\r\n",
-    "Stop-LumenProcesses $ownedRoots\r\n",
-    "foreach ($driverName in @('Monkey','WinDivert','WinDivert14','WinDivert64','WinDivert2')) {\r\n",
-    "    $svcKey = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\' + $driverName\r\n",
-    "    $svcImage = (Get-ItemProperty -Path $svcKey -Name ImagePath -ErrorAction SilentlyContinue).ImagePath\r\n",
-    "    if (-not $svcImage) { continue }\r\n",
-    "    $svcImage = $svcImage.ToLower()\r\n",
-    "    $owned = $false\r\n",
-    "    foreach ($root in $ownedRoots) { if ($svcImage.Contains($root)) { $owned = $true } }\r\n",
-    "    if (-not $owned) { continue }\r\n",
-    "    & sc.exe stop $driverName *> $null\r\n",
-    "    & sc.exe delete $driverName *> $null\r\n",
-    "}\r\n",
-    "Start-Sleep -Milliseconds 1200\r\n",
-    "try {\r\n",
-    "    if ((Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash -ine $expectedHash) { throw 'Update payload failed SHA-256 verification' }\r\n",
-    "    $tempExtractDir = Join-Path $tempDir 'extract'\r\n",
-    "    New-Item -ItemType Directory -Path $tempExtractDir -Force | Out-Null\r\n",
-    "    Expand-Archive -LiteralPath $setupPath -DestinationPath $tempExtractDir -Force\r\n",
-    "    $srcDir = $tempExtractDir\r\n",
-    "    if (Test-Path -Path (Join-Path $tempExtractDir 'Lumen')) {\r\n",
-    "        $srcDir = Join-Path $tempExtractDir 'Lumen'\r\n",
-    "    } elseif (Test-Path -Path (Join-Path $tempExtractDir 'LumenKVN')) {\r\n",
-    "        $srcDir = Join-Path $tempExtractDir 'LumenKVN'\r\n",
-    "    }\r\n",
-    "    $currentDataDir = Join-Path $currentAppDir 'data'\r\n",
-    "    $targetDataDir = Join-Path $appDir 'data'\r\n",
-    "    New-Item -ItemType Directory -Path $appDir -Force | Out-Null\r\n",
-    "    if ($currentAppDir -ine $appDir -and (Test-Path -LiteralPath $currentDataDir) -and -not (Test-Path -LiteralPath $targetDataDir)) {\r\n",
-    "        Copy-Item -LiteralPath $currentDataDir -Destination $appDir -Recurse -Force -ErrorAction Stop\r\n",
-    "    }\r\n",
-    "    $bundledDataDir = Join-Path $srcDir 'data'\r\n",
-    "    if (Test-Path -LiteralPath $bundledDataDir -PathType Container) {\r\n",
-    "        Copy-Item -LiteralPath $bundledDataDir -Destination $appDir -Recurse -Force -ErrorAction Stop\r\n",
-    "    }\r\n",
-    "    Get-ChildItem -Path $appDir -Force | ForEach-Object {\r\n",
-    "        $name = $_.Name.ToLower()\r\n",
-    "        if ($name -ne 'data' -and $name -ne 'portable.txt' -and $name -ne 'portable' -and $_.FullName -ne $tempDir) {\r\n",
-    "            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue\r\n",
-    "        }\r\n",
-    "    }\r\n",
-    "    Get-ChildItem -Path $srcDir -Force | ForEach-Object {\r\n",
-    "        if ($_.Name -ine 'data') {\r\n",
-    "            Move-Item -LiteralPath $_.FullName -Destination $appDir -Force -ErrorAction Stop\r\n",
-    "        }\r\n",
-    "    }\r\n",
-    "    if (-not (Test-Path -LiteralPath $exePath)) { throw 'Updated Lumen.exe was not found' }\r\n",
-    "    $started = Start-Process -FilePath $exePath -ArgumentList '--relaunched' -WorkingDirectory $appDir -PassThru -ErrorAction Stop\r\n",
-    "    Start-Sleep -Seconds 5\r\n",
-    "    if ($started.HasExited) {\r\n",
-    "        throw ('Updated application exited immediately with code ' + $started.ExitCode)\r\n",
-    "    }\r\n",
-    "    $legacyPortableNames = @('Lumen KVN','LumenKVN','lumen-kvn','Lumen_KVN')\r\n",
-    "    if ($currentAppDir -ine $appDir -and $legacyPortableNames -icontains (Split-Path -Leaf $currentAppDir)) {\r\n",
-    "        Remove-Item -LiteralPath $currentAppDir -Recurse -Force -ErrorAction SilentlyContinue\r\n",
-    "    }\r\n",
-    "}\r\n",
-    "catch {\r\n",
-    "    if (Test-Path -LiteralPath $exePath) { Start-Process -FilePath $exePath -ArgumentList '--relaunched' -WorkingDirectory $appDir -ErrorAction SilentlyContinue | Out-Null } elseif (Test-Path -LiteralPath $fallbackExe) { Start-Process -FilePath $fallbackExe -ArgumentList '--relaunched' -WorkingDirectory $currentAppDir -ErrorAction SilentlyContinue | Out-Null }\r\n",
-    "    New-Item -ItemType Directory -Path $logDir -Force | Out-Null\r\n",
-    "    ($_ | Out-String) | Set-Content -LiteralPath $errorLog -Encoding UTF8\r\n",
-    "    throw\r\n",
-    "}\r\n",
-    "Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue\r\n",
-    "",
-);
-
-const INSTALLED_REFERENCE: &str = concat!(
-    "$ErrorActionPreference = 'Stop'\r\n",
-    "$pidToWait = 4242\r\n",
-    "$setupPath = 'C:\\Temp\\lumen_update_1\\Lumen-Setup-windows-x64.exe'\r\n",
-    "$currentAppDir = 'C:\\Program Files\\Lumen'\r\n",
-    "$appDir = 'C:\\Program Files\\Lumen'\r\n",
-    "$exePath = 'C:\\Program Files\\Lumen\\Lumen.exe'\r\n",
-    "$fallbackExe = Join-Path $currentAppDir 'Lumen.exe'\r\n",
-    "$tempDir = 'C:\\Temp\\lumen_update_1'\r\n",
-    "$expectedVersion = '2.2.0'\r\n",
-    "$expectedHash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\r\n",
-    "$logDir = Join-Path (Join-Path $appDir 'data') 'logs'\r\n",
-    "$runtimeDir = Join-Path (Join-Path $appDir 'data') 'runtime'\r\n",
-    "$errorLog = Join-Path $logDir 'update_error.log'\r\n",
-    "$setupLog = Join-Path $logDir 'setup_update.log'\r\n",
-    "if ((Split-Path -Leaf $appDir) -ieq 'Program') { throw 'Install directory resolved to C:\\Program; aborting update.' }\r\n",
-    "New-Item -ItemType Directory -Path $appDir -Force | Out-Null\r\n",
-    "New-Item -ItemType Directory -Path $logDir -Force | Out-Null\r\n",
-    "New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null\r\n",
-    "$adminIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()\r\n",
-    "$adminPrincipal = New-Object Security.Principal.WindowsPrincipal($adminIdentity)\r\n",
-    "if (-not $adminPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Lumen updater must run as administrator to replace zapret drivers.' }\r\n",
-    "for ($i = 0; $i -lt 120; $i++) {\r\n",
-    "    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }\r\n",
-    "    Start-Sleep -Milliseconds 500\r\n",
-    "}\r\n",
-    "$proc = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue\r\n",
-    "if ($proc) { Stop-Process -Id $pidToWait -Force }\r\n",
-    "$ownedRoots = @($appDir, $currentAppDir) | Where-Object { $_ } | ForEach-Object { $_.ToLower() }\r\n",
-    "function Stop-LumenProcesses([string[]]$roots) {\r\n",
-    "    $names = @('Lumen','LumenKVN','Lumen-qml','LumenKVN-qml','xray','sing-box','singbox','winws','winws2','tun2socks','warp-svc')\r\n",
-    "    foreach ($candidate in (Get-Process -Name $names -ErrorAction SilentlyContinue)) {\r\n",
-    "        if (-not $candidate.Path) { continue }\r\n",
-    "        foreach ($root in $roots) {\r\n",
-    "            if ($candidate.Path.StartsWith(($root.TrimEnd('\\') + '\\'), [StringComparison]::OrdinalIgnoreCase)) {\r\n",
-    "                Stop-Process -InputObject $candidate -Force -ErrorAction SilentlyContinue\r\n",
-    "                break\r\n",
-    "            }\r\n",
-    "        }\r\n",
-    "    }\r\n",
-    "}\r\n",
-    "Stop-LumenProcesses $ownedRoots\r\n",
-    "function Remove-LumenDrivers($roots) {\r\n",
-    "    foreach ($driverName in @('Monkey','WinDivert','WinDivert14','WinDivert64','WinDivert2')) {\r\n",
-    "        $svcKey = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\' + $driverName\r\n",
-    "        $svcImage = (Get-ItemProperty -Path $svcKey -Name ImagePath -ErrorAction SilentlyContinue).ImagePath\r\n",
-    "        if (-not $svcImage) { continue }\r\n",
-    "        $svcImage = $svcImage.ToLower()\r\n",
-    "        $owned = $false\r\n",
-    "        foreach ($root in $roots) { if ($svcImage.Contains($root)) { $owned = $true } }\r\n",
-    "        if (-not $owned) { continue }\r\n",
-    "        & sc.exe stop $driverName *> $null\r\n",
-    "        & sc.exe delete $driverName *> $null\r\n",
-    "    }\r\n",
-    "}\r\n",
-    "Remove-LumenDrivers $ownedRoots\r\n",
-    "$zapretExeDir = Join-Path (Join-Path $appDir 'zapret') 'exe'\r\n",
-    "$currentDataDir = Join-Path $currentAppDir 'data'\r\n",
-    "if ($currentAppDir -ine $appDir -and (Test-Path -LiteralPath $currentDataDir)) {\r\n",
-    "    Copy-Item -LiteralPath $currentDataDir -Destination $appDir -Recurse -Force\r\n",
-    "}\r\n",
-    "foreach ($driverFile in @('Monkey64.sys','WinDivert32.sys','WinDivert64.sys')) {\r\n",
-    "    Remove-Item -LiteralPath (Join-Path $zapretExeDir $driverFile) -Force -ErrorAction SilentlyContinue\r\n",
-    "}\r\n",
-    "Start-Sleep -Milliseconds 1200\r\n",
-    "try {\r\n",
-    "    if ((Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash -ine $expectedHash) { throw 'Update payload failed SHA-256 verification' }\r\n",
-    "    $installDirArg = '/DIR=\"' + $appDir + '\"'\r\n",
-    "    $logArg = '/LOG=\"' + $setupLog + '\"'\r\n",
-    "    $installerArgs = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/FORCECLOSEAPPLICATIONS','/RESTARTEXITCODE=3010',$installDirArg,$logArg)\r\n",
-    "    $install = $null\r\n",
-    "    for ($attempt = 1; $attempt -le 3; $attempt++) {\r\n",
-    "        $install = Start-Process -FilePath $setupPath -ArgumentList $installerArgs -Wait -PassThru -ErrorAction Stop\r\n",
-    "        if ($install.ExitCode -eq 0 -or $install.ExitCode -eq 3010) { break }\r\n",
-    "        Stop-LumenProcesses $ownedRoots\r\n",
-    "        Remove-LumenDrivers $ownedRoots\r\n",
-    "        foreach ($driverFile in @('Monkey64.sys','WinDivert32.sys','WinDivert64.sys')) {\r\n",
-    "            Remove-Item -LiteralPath (Join-Path $zapretExeDir $driverFile) -Force -ErrorAction SilentlyContinue\r\n",
-    "        }\r\n",
-    "        Start-Sleep -Seconds 2\r\n",
-    "    }\r\n",
-    "    if ($install.ExitCode -ne 0 -and $install.ExitCode -ne 3010) {\r\n",
-    "        $setupTail = ''\r\n",
-    "        if (Test-Path -LiteralPath $setupLog) { $setupTail = (Get-Content -LiteralPath $setupLog -Tail 30 -ErrorAction SilentlyContinue) -join [Environment]::NewLine }\r\n",
-    "        throw ('Installer exited with code ' + $install.ExitCode + [Environment]::NewLine + 'Setup log tail:' + [Environment]::NewLine + $setupTail) }\r\n",
-    "    $uninstallKeys = @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{9B0BE72A-7D80-4D43-9871-3A5F0DA0D9C6}_is1','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{9B0BE72A-7D80-4D43-9871-3A5F0DA0D9C6}_is1','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{9B0BE72A-7D80-4D43-9871-3A5F0DA0D9C6}_is1','HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LumenKVN_is1','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LumenKVN_is1','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LumenKVN_is1')\r\n",
-    "    foreach ($uk in $uninstallKeys) { try { $loc = (Get-ItemProperty -LiteralPath $uk -ErrorAction Stop).InstallLocation; if ($loc -and (Test-Path -LiteralPath (Join-Path $loc 'Lumen.exe'))) { $appDir = $loc.TrimEnd('\\'); $exePath = Join-Path $appDir 'Lumen.exe'; break } elseif ($loc -and (Test-Path -LiteralPath (Join-Path $loc 'LumenKVN.exe'))) { $appDir = $loc.TrimEnd('\\'); $exePath = Join-Path $appDir 'Lumen.exe'; break } } catch {} }\r\n",
-    "    $currentDataDir = Join-Path $currentAppDir 'data'\r\n",
-    "    if ($currentAppDir -ine $appDir -and (Test-Path -LiteralPath $currentDataDir)) {\r\n",
-    "        Copy-Item -LiteralPath $currentDataDir -Destination $appDir -Recurse -Force\r\n",
-    "    }\r\n",
-    "    if (-not (Test-Path -LiteralPath $exePath)) { throw 'Updated Lumen.exe was not installed' }\r\n",
-    "    $versionFile = Join-Path $runtimeDir 'update_version.txt'\r\n",
-    "    Remove-Item -LiteralPath $versionFile -Force -ErrorAction SilentlyContinue\r\n",
-    r#"    $versionProbe = Start-Process -FilePath $exePath -ArgumentList ('--version-file "' + $versionFile + '"') -WorkingDirectory $appDir -WindowStyle Hidden -Wait -PassThru"#,
-    "\r\n",
-    "    $versionProbeExitCode = $versionProbe.ExitCode\r\n",
-    "    if ($versionProbeExitCode -ne 0) { throw ('Version probe exited with code ' + $versionProbeExitCode) }\r\n",
-    "    $versionLine = Get-Content -LiteralPath $versionFile -ErrorAction SilentlyContinue | Select-Object -First 1\r\n",
-    "    if ($null -eq $versionLine -or [string]::IsNullOrWhiteSpace([string]$versionLine)) { throw 'Updated executable did not write version probe file' }\r\n",
-    "    $installedVersion = ([string]$versionLine).Trim().TrimStart('v')\r\n",
-    "    if ($expectedVersion -and $installedVersion -ne $expectedVersion.TrimStart('v')) { throw ('Updated executable reports v' + $installedVersion + ', expected v' + $expectedVersion) }\r\n",
-    "    $oldExePath = Join-Path $currentAppDir 'Lumen.exe'\r\n",
-    "    $oldLegacyExePath = Join-Path $currentAppDir 'LumenKVN.exe'\r\n",
-    "    $currentRoot = [System.IO.Path]::GetPathRoot($currentAppDir)\r\n",
-    "    $currentParent = Split-Path -Parent $currentAppDir\r\n",
-    "    $isRootProgramDir = ((Split-Path -Leaf $currentAppDir) -ieq 'Program' -and $currentParent.TrimEnd('\\') -ieq $currentRoot.TrimEnd('\\'))\r\n",
-    "    $legacyDirNames = @('Lumen KVN','LumenKVN','lumen-kvn','Lumen_KVN')\r\n",
-    "    $isLegacyNamedDir = $legacyDirNames -icontains (Split-Path -Leaf $currentAppDir)\r\n",
-    "    $hasLegacyApp = (Test-Path -LiteralPath $oldExePath) -or (Test-Path -LiteralPath $oldLegacyExePath)\r\n",
-    "    if ($currentAppDir -ine $appDir -and ($isRootProgramDir -or $isLegacyNamedDir) -and $hasLegacyApp) {\r\n",
-    "        Remove-Item -LiteralPath $currentAppDir -Recurse -Force -ErrorAction SilentlyContinue\r\n",
-    "    }\r\n",
-    "    $legacyRootProgram = 'C:\\Program'\r\n",
-    "    $legacyRootExe = Join-Path $legacyRootProgram 'Lumen.exe'\r\n",
-    "    $legacyRootOldExe = Join-Path $legacyRootProgram 'LumenKVN.exe'\r\n",
-    "    if ($legacyRootProgram -ine $appDir -and ((Test-Path -LiteralPath $legacyRootExe) -or (Test-Path -LiteralPath $legacyRootOldExe))) {\r\n",
-    "        Remove-Item -LiteralPath $legacyRootProgram -Recurse -Force -ErrorAction SilentlyContinue\r\n",
-    "    }\r\n",
-    "    $started = Start-Process -FilePath $exePath -ArgumentList '--relaunched' -WorkingDirectory $appDir -PassThru -ErrorAction Stop\r\n",
-    "    Start-Sleep -Seconds 5\r\n",
-    "    if ($started.HasExited) {\r\n",
-    "        throw ('Updated application exited immediately with code ' + $started.ExitCode)\r\n",
-    "    }\r\n",
-    "}\r\n",
-    "catch {\r\n",
-    "    if (Test-Path -LiteralPath $exePath) { Start-Process -FilePath $exePath -ArgumentList '--relaunched' -WorkingDirectory $appDir -ErrorAction SilentlyContinue | Out-Null } elseif (Test-Path -LiteralPath $fallbackExe) { Start-Process -FilePath $fallbackExe -ArgumentList '--relaunched' -WorkingDirectory $currentAppDir -ErrorAction SilentlyContinue | Out-Null }\r\n",
-    "    New-Item -ItemType Directory -Path $logDir -Force | Out-Null\r\n",
-    "    ($_ | Out-String) | Set-Content -LiteralPath $errorLog -Encoding UTF8\r\n",
-    "    throw\r\n",
-    "}\r\n",
-    "Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue\r\n",
-    "",
-);
-
-fn reference_context(portable: bool) -> UpdateScriptContext {
-    UpdateScriptContext {
-        pid: 4242,
-        setup_path: PathBuf::from(r"C:\Temp\lumen_update_1\Lumen-Setup-windows-x64.exe"),
-        current_app_dir: PathBuf::from(r"C:\Program Files\Lumen"),
-        app_dir: PathBuf::from(r"C:\Program Files\Lumen"),
-        temp_dir: PathBuf::from(r"C:\Temp\lumen_update_1"),
-        expected_version: "2.2.0".into(),
-        expected_hash: "a".repeat(64),
-        portable,
-    }
-}
-
-/// Keep the generated Windows scripts byte-identical to the fixtures
-/// (CRLF-joined line list with these exact context values).
-#[test]
-fn update_scripts_match_the_windows_fixtures() {
-    assert_eq!(build_update_script(&reference_context(true)), PORTABLE_REFERENCE);
-    assert_eq!(
-        build_update_script(&reference_context(false)),
-        INSTALLED_REFERENCE
-    );
 }

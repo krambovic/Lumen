@@ -1,0 +1,33 @@
+    # Only a verified executable (and optionally its identical old alias)
+    # ever leaves staging. The app directory itself is not a replacement set.
+    $candidate = Join-Path $tempDir 'candidate.exe'
+    Assert-LumenHash $candidate $newHash
+    $stage = Join-Path $appDir ('.lumen-update-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+    Assert-LumenPath $stage $true
+    $names = @('Lumen.exe')
+    if ($replaceBridge) { $names += 'LumenKVN.exe' }
+    foreach ($name in $names) {
+        $item = [pscustomobject]@{
+            Attempted = $false
+            Live = Join-Path $appDir $name
+            Next = Join-Path $stage $name
+            Backup = Join-Path $stage ('previous-' + $name)
+            Rejected = Join-Path $stage ('rejected-' + $name)
+        }
+        Assert-LumenHash $item.Live $runningHash
+        [IO.File]::Copy($candidate, $item.Next, $false)
+        Assert-LumenHash $item.Next $newHash
+        $work += $item
+    }
+    Test-LumenReadiness ($work[0].Next) $stage
+    foreach ($item in $work) {
+        Assert-LumenHash $item.Next $newHash
+        Assert-LumenHash $item.Live $runningHash
+        if (Test-Path -LiteralPath $item.Backup) { throw 'Backup path already exists' }
+        $item.Attempted = $true
+        [IO.File]::Replace($item.Next, $item.Live, $item.Backup, $false)
+        Assert-LumenHash $item.Backup $runningHash
+        Assert-LumenHash $item.Live $newHash
+    }
+    $cleanup += $candidate

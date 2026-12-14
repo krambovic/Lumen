@@ -87,6 +87,30 @@ pub fn tray_available() -> bool {
 
 // ── Entry point ──────────────────────────────────────────────────────────
 
+fn update_ready_name(args: &[String]) -> Option<String> {
+    if !args.iter().any(|arg| arg == "--relaunched") {
+        return None;
+    }
+    let nonce = args.iter().find_map(|arg| arg.strip_prefix("--update-ready="))?;
+    (nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!(r"Local\Lumen.UpdateReady.{nonce}"))
+}
+
+#[cfg(windows)]
+fn confirm_update_ready(name: &str) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    use windows::core::HSTRING;
+    // The updater owns the event and keeps it alive while it waits. No file
+    // path is accepted from a relaunch argument and no event is created here.
+    unsafe {
+        if let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(name)) {
+            let _ = SetEvent(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
 /// Port of `main_qml.main()`. Returns the process exit code.
 pub fn run() -> i32 {
     // The rendering backend is fixed to glow (OpenGL) at compile time.
@@ -249,6 +273,7 @@ pub struct ShellApp {
     initial_deep_link: String,
     start_in_tray: bool,
     first_frame_done: bool,
+    pending_update_ack: Option<(u64, String)>,
     deferred_fallback_deadline: Option<Instant>,
     system_dark: bool,
     system_dark_refresh_at: Instant,
@@ -322,6 +347,7 @@ impl ShellApp {
             initial_deep_link,
             start_in_tray,
             first_frame_done: false,
+            pending_update_ack: None,
             deferred_fallback_deadline: None,
             system_dark: false,
             system_dark_refresh_at: Instant::now(),
@@ -622,6 +648,10 @@ impl ShellApp {
         // A logon autostart stays hidden until the user asks for the window.
         if !(self.start_in_tray && self.tray.is_some()) {
             self.request_reveal(false);
+        }
+        if let Some(name) = update_ready_name(&std::env::args().collect::<Vec<_>>()) {
+            self.pending_update_ack = Some((ctx.cumulative_frame_nr(), name));
+            ctx.request_repaint();
         }
     }
 
@@ -1647,6 +1677,14 @@ impl eframe::App for ShellApp {
             self.bridge.run_toast_action(&action_id);
         }
         self.first_frame(ctx);
+        if let Some((_, name)) = self.pending_update_ack
+            .take_if(|(first, _)| ctx.cumulative_frame_nr() > *first)
+        {
+            #[cfg(windows)]
+            confirm_update_ready(&name);
+            #[cfg(not(windows))]
+            let _ = name;
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1679,6 +1717,16 @@ mod tests {
             crate::view_models::app_bridge::flag_svg_data_uri("AD")
                 .starts_with("data:image/svg+xml;base64,")
         );
+    }
+
+    #[test]
+    fn update_ready_event_is_scoped_to_a_single_relaunch() {
+        let nonce = "1a".repeat(16);
+        let arg = format!("--update-ready={nonce}");
+        assert!(update_ready_name(std::slice::from_ref(&arg)).is_none());
+        assert!(update_ready_name(&["--relaunched".into(), "--update-ready=bad/path".into()]).is_none());
+        let name = update_ready_name(&["--relaunched".into(), arg]).unwrap();
+        assert_eq!(name, format!(r"Local\Lumen.UpdateReady.{nonce}"));
     }
 
     /// test_single_instance_activation.test_should_start_in_tray_conditions —

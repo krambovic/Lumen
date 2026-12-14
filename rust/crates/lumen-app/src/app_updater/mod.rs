@@ -1,7 +1,8 @@
 //! Self-update download and install flow: fetch the release asset (segmented
 //! when the server supports ranges), verify its SHA-256, then stage and launch
-//! the elevated PowerShell install/restart script.
+//! the PowerShell install/restart script (elevated for Setup only).
 
+mod portable;
 mod script;
 #[cfg(test)]
 mod tests;
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail, ensure};
 use lumen_core::constants::base_dir;
 use lumen_core::http_utils::{redirect_blocked, user_agent, WindowsDirectRoute};
 use parking_lot::Mutex;
@@ -24,7 +25,8 @@ use url::Url;
 
 use crate::app_update_check::AppUpdate;
 
-pub use script::{build_update_script, UpdateScriptContext};
+pub use portable::PortablePlan;
+pub use script::{UpdateScriptContext, build_update_script};
 
 pub const GITHUB_REPO: &str = "krambovic/Lumen";
 /// Inno Setup uninstall key of the current installer package.
@@ -232,18 +234,14 @@ pub fn registered_install_dir() -> Option<PathBuf> {
     None
 }
 
-/// Where the update must land: portable builds stay (or move out of a legacy
-/// name), installed builds follow the registry, else `C:\Program Files\Lumen`.
+/// Portable upgrades never relocate an existing tree. Installed upgrades also
+/// require a matching registration before any automatic changes are attempted.
 pub fn target_app_dir(current_app_dir: &Path) -> PathBuf {
     target_app_dir_in(current_app_dir, is_portable())
 }
 
 pub fn target_app_dir_in(current_app_dir: &Path, portable: bool) -> PathBuf {
     if portable {
-        let renamed = renamed_app_dir(current_app_dir);
-        if is_legacy_app_dir(current_app_dir) && !renamed.exists() {
-            return renamed;
-        }
         return current_app_dir.to_path_buf();
     }
     if is_root_program_dir(current_app_dir) {
@@ -371,9 +369,10 @@ pub fn extract_digest(value: &str) -> String {
 
 /// `_sha256_file`: hash in 1 MiB chunks, no cancellation checks (Python).
 pub fn sha256_file(file_path: &Path) -> Result<String> {
-    use std::io::Read;
+    sha256_reader(std::fs::File::open(file_path)?)
+}
 
-    let mut file = std::fs::File::open(file_path)?;
+fn sha256_reader(mut file: impl std::io::Read) -> Result<String> {
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
@@ -810,15 +809,65 @@ async fn download_to_path(
 
 // ── staging ─────────────────────────────────────────────────────────────────
 
-/// Verify the downloaded payload and write the elevated install script next to
-/// it. Reported failures (missing/mismatched digest) surface as
-/// `ReportedFailure` errors after emitting the user-facing message.
+/// Never target a neighbouring installation or a different copy named in
+/// the registry. A legacy installation needs an explicit manual migration.
+fn active_installation(portable: bool) -> Result<PathBuf> {
+    let registration = if portable { None } else { registered_install_dir() };
+    validate_installation(
+        base_dir(),
+        &std::env::current_exe()?,
+        portable,
+        registration.as_deref(),
+    )
+}
+
+fn validate_installation(
+    dir: &Path,
+    running: &Path,
+    portable: bool,
+    registration: Option<&Path>,
+) -> Result<PathBuf> {
+    let dir = resolve_noverbatim(dir);
+    let canonical = dir.canonicalize()?;
+    let executable = canonical.join(script::EXE_NAME);
+    ensure!(
+        running.canonicalize()? == executable
+            && executable.canonicalize()? == executable
+            && is_portable_at(&dir) == portable,
+        "Нельзя подтвердить текущий Lumen.exe. Обновите программу вручную."
+    );
+    if !portable {
+        ensure!(
+            registration.and_then(|path| path.canonicalize().ok()).as_ref() == Some(&canonical)
+                && !is_root_program_dir(&dir)
+                && !is_legacy_app_dir(&dir),
+            "Каталог установки не подтверждён. Автоматический перенос отключён."
+        );
+    }
+    Ok(dir)
+}
+
+/// Verify the payload, the original application and the portable inventory
+/// before handing anything to a child process.
 pub async fn verify_and_stage_script(
     temp_dir: &Path,
     setup_path: &Path,
     update: &AppUpdate,
     portable: bool,
     events: &mpsc::UnboundedSender<AppUpdateDownloadEvent>,
+) -> Result<(PathBuf, String)> {
+    verify_and_stage_in(temp_dir, setup_path, update, portable, events, || {
+        active_installation(portable)
+    })
+}
+
+fn verify_and_stage_in(
+    temp_dir: &Path,
+    setup_path: &Path,
+    update: &AppUpdate,
+    portable: bool,
+    events: &mpsc::UnboundedSender<AppUpdateDownloadEvent>,
+    installation: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<(PathBuf, String)> {
     let _ = events.send(AppUpdateDownloadEvent::Status(
         if portable {
@@ -841,8 +890,18 @@ pub async fn verify_and_stage_script(
         bail!(ReportedFailure);
     }
 
-    let real_hash = sha256_file(setup_path)?;
-    if real_hash.to_lowercase() != expected_hash.to_lowercase() {
+    // Hash and inspect the same open package. On Windows deny concurrent
+    // writes and replacement for the duration of this check.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    let mut package = options.open(setup_path)?;
+    let real_hash = sha256_reader(&mut package)?;
+    if !real_hash.eq_ignore_ascii_case(&expected_hash) {
         let _ = events.send(AppUpdateDownloadEvent::Error(
             if portable {
                 "Контрольная сумма архива не совпадает"
@@ -857,18 +916,30 @@ pub async fn verify_and_stage_script(
     let _ = events.send(AppUpdateDownloadEvent::Progress(100));
     let _ = events.send(AppUpdateDownloadEvent::Status("Подготовка установки...".into()));
 
-    let current_app_dir = resolve_noverbatim(base_dir());
-    let app_dir = target_app_dir(&current_app_dir);
+    let current_app_dir = installation()?;
+    let running_hash = sha256_file(&current_app_dir.join(script::EXE_NAME))?;
+    let plan = if portable {
+        use std::io::Seek;
+        package.rewind()?;
+        Some(portable::prepare(
+            package,
+            &current_app_dir,
+            temp_dir,
+            &running_hash,
+        )?)
+    } else {
+        None
+    };
     let script = temp_dir.join("_update.ps1");
     let script_text = build_update_script(&UpdateScriptContext {
         pid: std::process::id(),
         setup_path: setup_path.to_path_buf(),
-        current_app_dir: current_app_dir.clone(),
-        app_dir,
+        current_app_dir,
+        running_hash,
         temp_dir: temp_dir.to_path_buf(),
         expected_version: update.version.clone(),
         expected_hash: expected_hash.clone(),
-        portable,
+        portable: plan,
     });
     write_utf8_bom_text(&script, &script_text)?;
     Ok((script, expected_hash))
@@ -909,8 +980,8 @@ async fn stage_inner(
         .tempdir()?;
     let temp_path = temp_dir.path().to_path_buf();
     let portable = is_portable();
-    let default_setup = default_asset_name(portable);
-    let setup_name = safe_asset_name(&update.asset_name, default_setup);
+    // Keep downloaded bytes distinct from the generated script and candidate.
+    let setup_name = default_asset_name(portable);
     let setup_path = temp_path.join(setup_name);
 
     let mut downloaded_ok = false;
@@ -974,8 +1045,9 @@ async fn stage_inner(
     let (script, expected_hash) =
         verify_and_stage_script(temp_dir.path(), &setup_path, update, portable, events).await?;
 
-    // The installer requires elevation and owns Windows registration.
-    match launch_update_script(&script, true) {
+    cancellation.check()?;
+    // Only the registered installer needs administrative privileges.
+    match launch_update_script(&script, !portable) {
         Ok(true) => {}
         Ok(false) => {
             let _ = events.send(AppUpdateDownloadEvent::Error(
@@ -1016,7 +1088,7 @@ async fn stage(
     }
 }
 
-/// Download the update, verify its digest and launch the elevated install
+/// Download the update, verify its digest and launch the appropriate install
 /// script (`UpdateDownloader.run`). `Err` only for cancellation; every other
 /// failure is reported through the event stream.
 pub async fn run_update_flow(
