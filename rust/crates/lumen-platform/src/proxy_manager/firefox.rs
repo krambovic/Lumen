@@ -47,10 +47,14 @@ impl FirefoxProxyManager {
         }
         let mut backup = self.load_backup()?;
         let block = proxy_block(port, bypass_lan);
+        let mut failed = 0usize;
         for profile in profiles {
-            // Each profile has its own durable snapshot before either file is changed.
-            let _ = self.enable_profile(&mut backup, profile, &block);
+            // Continue independent profiles, but do not hide partial failure.
+            if self.enable_profile(&mut backup, profile, &block).is_err() {
+                failed += 1;
+            }
         }
+        anyhow::ensure!(failed == 0, "Не удалось настроить профили Firefox: {failed} из {}", profiles.len());
         Ok(())
     }
 
@@ -58,7 +62,7 @@ impl FirefoxProxyManager {
         let previous = backup.get(profile).cloned();
         let mut original = match previous.as_ref() {
             Some(Value::Object(original)) => original.clone(),
-            Some(_) => return Ok(()), // Unverified legacy browser backup.
+            Some(_) => anyhow::bail!("Непроверенная резервная копия Firefox"),
             None => {
                 let mut original = Map::new();
                 for name in FILES {
@@ -105,6 +109,7 @@ impl FirefoxProxyManager {
             return Ok(());
         }
         let mut remaining = Backup::new();
+        let mut failed_files = 0usize;
         for (profile, original) in backup {
             let original = match original {
                 Value::Object(files) => files,
@@ -128,6 +133,9 @@ impl FirefoxProxyManager {
                     applied,
                     pending,
                 );
+                if restore.is_err() {
+                    failed_files += 1;
+                }
                 if pending || restore.is_err() {
                     // When running, keep originals even if the immediate restore succeeds.
                     failed.insert(name.into(), content.clone());
@@ -140,7 +148,10 @@ impl FirefoxProxyManager {
                 remaining.insert(profile, Value::Object(failed));
             }
         }
-        self.save_backup(&remaining)
+        self.save_backup(&remaining)?;
+        anyhow::ensure!(failed_files == 0,
+            "Не удалось восстановить {failed_files} файлов Firefox. Резервные копии сохранены");
+        Ok(())
     }
 
     fn load_backup(&self) -> Result<Backup> {
@@ -556,7 +567,8 @@ mod tests {
         let writable = dir.path().join("writable.default");
         fs::create_dir_all(locked.join("user.js"))?;
         fs::create_dir(&writable)?;
-        manager.enable_profiles(&[locked, writable.clone()], 10808, false)?;
+        let error = manager.enable_profiles(&[locked, writable.clone()], 10808, false).unwrap_err();
+        assert!(error.to_string().contains("1 из 2"));
         assert!(
             read_prefs(&writable.join("user.js"))?
                 .unwrap()

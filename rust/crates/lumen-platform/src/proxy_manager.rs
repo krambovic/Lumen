@@ -116,39 +116,44 @@ impl ProxyManager {
 
     /// The system and Firefox both use the mixed inbound on `socks_port`.
     pub fn enable(&self, socks_port: u16, bypass_lan: bool, configure_firefox: bool) -> Result<()> {
-        let _lock = self.lock()?;
-        self.enable_system(&WinInet, socks_port, bypass_lan)?;
-        if configure_firefox {
-            let _ = self.firefox.enable(socks_port, bypass_lan);
-        } else {
-            let _ = self.firefox.disable();
+        if let Some(warning) = self.enable_with_warning(socks_port, bypass_lan, configure_firefox)? {
+            bail!("{warning}");
         }
         Ok(())
+    }
+
+    /// The optional browser step must not turn a verified WinINET activation
+    /// into a false system failure. Report partial success to the controller.
+    pub fn enable_with_warning(
+        &self, socks_port: u16, bypass_lan: bool, configure_firefox: bool,
+    ) -> Result<Option<String>> {
+        let _lock = self.lock()?;
+        self.enable_system(&WinInet, socks_port, bypass_lan)?;
+        let browser = if configure_firefox {
+            self.firefox.enable(socks_port, bypass_lan)
+        } else {
+            self.firefox.disable()
+        };
+        Ok(browser.err().map(|error| {
+            format!("Системный прокси включён, но Firefox настроен не полностью: {error}")
+        }))
     }
 
     pub fn disable(&self, restore_previous: bool) -> Result<bool> {
         let _lock = self.lock()?;
         let restored = self.disable_system(&WinInet, restore_previous)?;
         if restored {
-            let _ = self.firefox.disable();
+            self.firefox.disable().context("Системный прокси восстановлен, но не все профили Firefox удалось вернуть")?;
         }
         Ok(restored)
     }
 
     pub fn reconcile_stale_state(&self) -> Result<bool> {
         let _lock = self.lock()?;
-        let restored = match self.load_receipt() {
-            Ok(Some(receipt)) => self.restore_owned(&WinInet, receipt, true)?,
-            Ok(None) => {
-                // Finish a browser restore deferred until Firefox exited.
-                let _ = self.firefox.disable();
-                false
-            }
-            Err(_) => false,
-        };
-        if restored {
-            let _ = self.firefox.disable();
-        }
+        let restored = self.disable_system(&WinInet, true)?;
+        // Also finish a browser restore deferred until Firefox exited, but
+        // never touch a browser when system ownership could not be proven.
+        self.firefox.disable().context("Не удалось восстановить все профили Firefox")?;
         Ok(restored)
     }
 
@@ -289,9 +294,9 @@ impl ProxyManager {
     }
 
     fn disable_system(&self, system: &impl SystemProxy, restore_previous: bool) -> Result<bool> {
-        match self.load_receipt() {
-            Ok(Some(receipt)) => self.restore_owned(system, receipt, restore_previous),
-            _ => Ok(false),
+        match self.load_receipt().context("Не удалось прочитать резервную копию прокси. Настройки не изменены")? {
+            Some(receipt) => self.restore_owned(system, receipt, restore_previous),
+            None => Ok(false),
         }
     }
 
@@ -301,11 +306,10 @@ impl ProxyManager {
         receipt: Receipt,
         restore_previous: bool,
     ) -> Result<bool> {
-        if owner_is_live_elsewhere(system, receipt.owner)
-            || !matches_owned(system, &receipt.applied)?
-        {
-            return Ok(false);
-        }
+        ensure!(!owner_is_live_elsewhere(system, receipt.owner),
+            "Прокси занят другим экземпляром Lumen либо владелец не подтверждён. Настройки не изменены");
+        ensure!(matches_owned(system, &receipt.applied)?,
+            "Параметры прокси изменены вне Lumen. Автоматическое восстановление пропущено");
         let desired = if restore_previous {
             receipt.original
         } else {
@@ -347,9 +351,7 @@ fn owner_is_live_elsewhere(system: &impl SystemProxy, (pid, generation): (u32, u
 
 fn matches_owned(system: &impl SystemProxy, applied: &Snapshot) -> Result<bool> {
     let current = system.read()?;
-    let Ok(flags) = system.flags() else {
-        return Ok(false);
-    };
+    let flags = system.flags().context("Не удалось проверить параметры WinINET. Настройки не изменены")?;
     if current == applied.settings && flags == applied.flags {
         return Ok(true);
     }

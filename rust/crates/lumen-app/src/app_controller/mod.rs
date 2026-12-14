@@ -425,6 +425,7 @@ pub struct AppController {
     // ── shutdown / startup bookkeeping ─────────────────────────────────────
     pub(crate) shutting_down: Arc<AtomicBool>,
     pub(crate) system_shutdown: bool,
+    startup_proxy_warning: Option<String>,
     pub(crate) deferred_services_started: bool,
     pub(crate) startup_sync_active: bool,
     pub(crate) startup_generation: Arc<AtomicU64>,
@@ -556,6 +557,7 @@ impl AppController {
             zapret_waits: ZapretWaits::default(),
             shutting_down: Arc::new(AtomicBool::new(false)),
             system_shutdown: false,
+            startup_proxy_warning: None,
             deferred_services_started: false,
             startup_sync_active: false,
             startup_generation: Arc::new(AtomicU64::new(0)),
@@ -577,6 +579,7 @@ impl AppController {
                 controller.log_raw("[proxy] Restored system proxy after an interrupted session");
             }
             Err(error) => {
+                controller.startup_proxy_warning = Some(error.to_string());
                 controller.log_raw(&format!(
                     "[app] Could not restore system proxy after an interrupted session: {error}"
                 ));

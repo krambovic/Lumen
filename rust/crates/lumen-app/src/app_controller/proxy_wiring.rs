@@ -23,15 +23,21 @@ impl AppController {
     ) -> Result<(), String> {
         let socks_port =
             u16::try_from(socks_port).map_err(|_| format!("invalid socks port {socks_port}"))?;
-        self.proxy
-            .enable(socks_port, bypass_lan, configure_firefox)
-            .map_err(|error| error.to_string())
+        if let Some(warning) = self.proxy
+            .enable_with_warning(socks_port, bypass_lan, configure_firefox)
+            .map_err(|error| error.to_string())?
+        {
+            self.log(&format!("[proxy] {warning}"));
+            self.emit_status("warning", &warning);
+        }
+        Ok(())
     }
 
     /// Python `proxy.disable(restore_previous=...)`.
     pub(crate) fn proxy_disable(&mut self, restore_previous: bool) {
         if let Err(error) = self.proxy.disable(restore_previous) {
             self.log(&format!("[proxy] disable failed: {error}"));
+            self.emit_status("warning", &error.to_string());
         }
     }
 

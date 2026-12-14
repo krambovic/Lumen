@@ -236,6 +236,9 @@ pub(crate) fn default_state() -> AppState {
 impl AppController {
     /// Python `load`.
     pub fn load(&mut self) -> bool {
+        if let Some(warning) = self.startup_proxy_warning.take() {
+            self.emit_status("warning", &warning);
+        }
         self.load_state = LoadState::Unloaded;
         match self.storage.load() {
             Err(StateLoadError::PassphraseRequired) => {
@@ -440,10 +443,11 @@ impl AppController {
             self.schedule_delayed(Duration::ZERO, DelayedAction::DiscordProxy);
         }
 
-        if old_proxy && !settings.enable_system_proxy {
-            let _ = self.proxy.disable_necko_overrides();
-        } else if old_firefox_proxy && !settings.firefox_proxy_integration {
-            let _ = self.proxy.disable_necko_overrides();
+        if ((old_proxy && !settings.enable_system_proxy)
+            || (old_firefox_proxy && !settings.firefox_proxy_integration))
+            && let Err(error) = self.proxy.disable_necko_overrides()
+        {
+            self.emit_status("warning", &format!("Не удалось восстановить настройки Firefox: {error}"));
         }
 
         let startup_changed = old_launch != settings.launch_on_startup

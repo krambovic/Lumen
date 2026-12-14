@@ -95,7 +95,8 @@ fn external_changes_and_foreign_live_owner_block_automatic_writes() -> Result<()
     manager.enable_system(&system, 10808, false)?;
     system.writes.set(0);
     system.current.borrow_mut().auto_config_url = "https://external/proxy.pac".into();
-    assert!(!manager.disable_system(&system, true)?);
+    let error = manager.disable_system(&system, true).unwrap_err();
+    assert!(error.to_string().contains("изменены вне Lumen"));
     assert!(manager.enable_system(&system, 10808, false).is_err());
     assert_eq!(system.writes.get(), 0);
     let mut receipt = manager.load_receipt()?.unwrap();
@@ -103,6 +104,8 @@ fn external_changes_and_foreign_live_owner_block_automatic_writes() -> Result<()
     manager.store_receipt(&receipt)?;
     system.foreign_owner.set(Some(1234));
     assert!(manager.reset_system(&system).is_err());
+    let error = manager.disable_system(&system, true).unwrap_err();
+    assert!(error.to_string().contains("другим экземпляром"));
     assert_eq!(system.writes.get(), 0);
     assert!(manager.backup_path.is_file());
     Ok(())
@@ -115,9 +118,12 @@ fn unverifiable_or_unwritable_receipt_prevents_any_proxy_change() -> Result<()> 
     let manager = ProxyManager::new(dir.path().into());
     fs::write(&manager.backup_path, b"{\"ProxyEnable\":1}")?;
     assert!(manager.enable_system(&system, 10808, false).is_err());
-    assert!(!manager.disable_system(&system, true)?);
+    let error = manager.disable_system(&system, true).unwrap_err();
+    assert!(error.to_string().contains("прочитать резервную копию"));
     assert_eq!(system.writes.get(), 0);
     fs::remove_file(&manager.backup_path)?;
+    assert!(!manager.disable_system(&system, true)?);
+    assert_eq!(system.writes.get(), 0);
 
     let file_as_directory = dir.path().join("file");
     fs::write(&file_as_directory, b"not a directory")?;
