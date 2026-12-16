@@ -1,6 +1,6 @@
 //! Authenticated, cancellable loopback Clash API reads without ambient proxies.
 
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -26,11 +26,19 @@ pub struct MetricsApiError {
 
 impl MetricsApiError {
     pub fn new(reason: impl Into<String>) -> Self {
-        Self { reason: reason.into(), status: 0, unsupported: false }
+        Self {
+            reason: reason.into(),
+            status: 0,
+            unsupported: false,
+        }
     }
 
     fn with_status(reason: impl Into<String>, status: u16, unsupported: bool) -> Self {
-        Self { reason: reason.into(), status: i32::from(status), unsupported }
+        Self {
+            reason: reason.into(),
+            status: i32::from(status),
+            unsupported,
+        }
     }
 }
 
@@ -118,80 +126,73 @@ impl ClashApiClient {
         }
         // HTTPConnection ignores HTTP(S)_PROXY and NO_PROXY, and never follows
         // redirects. The bearer credential cannot escape this loopback peer.
-        let mut buffer: Vec<u8> = Vec::with_capacity(8192);
-        let mut chunk = [0u8; 65536];
-        let mut head_done = false;
-        let (status, content_length, chunked) = loop {
-            if head_done {
-                break parse_head(&buffer)?;
+        let mut reader = BufReader::new(DeadlineReader {
+            stream,
+            closed: &self.closed,
+            deadline,
+        });
+        let mut head = Vec::new();
+        loop {
+            let line = framed_line(&mut reader, MAX_FRAMING_BYTES - head.len())?;
+            head.extend_from_slice(&line);
+            if line == b"\r\n" {
+                break;
             }
-            let read = stream.read(&mut chunk);
-            match read {
-                Ok(0) => return Err(MetricsApiError::new("Clash API unavailable (BadStatusLine)")),
-                Ok(size) => {
-                    buffer.extend_from_slice(&chunk[..size]);
-                    if find_head_end(&buffer).is_some() {
-                        head_done = true;
+        }
+        let (status, content_length, chunked) = parse_head(&head)?;
+        if status != 200 {
+            // Inspect only a bounded error prefix; do not log its contents.
+            let mut prefix = Vec::new();
+            if chunked {
+                if let Ok(line) = framed_line(&mut reader, MAX_FRAMING_BYTES) {
+                    if let Ok(length) = chunk_length(&line) {
+                        let _ = (&mut reader)
+                            .take(length.min(4096))
+                            .read_to_end(&mut prefix);
                     }
                 }
-                Err(err) => return Err(MetricsApiError::new(io_reason(&err))),
+            } else {
+                let _ = (&mut reader)
+                    .take(content_length.unwrap_or(4096).min(4096))
+                    .read_to_end(&mut prefix);
             }
-        };
-        let head_len = find_head_end(&buffer).unwrap_or(buffer.len());
-        if status != 200 {
-            // Core delay handlers may report unsupported transports as 504.
-            // Inspect a bounded error body without logging it or treating
-            // capability errors as failed profile health.
-            let body_len = buffer.len() - head_len;
-            if body_len < 4096 {
-                let _ = read_more(stream, &mut buffer, 4096 - body_len);
-            }
-            let body = &buffer[head_len..];
-            let text = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_lowercase();
+            let message = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
             let unsupported = ["unsupported", "not supported", "not implemented"]
                 .iter()
-                .any(|term| text.contains(term));
+                .any(|term| message.contains(term));
             return Err(MetricsApiError::with_status(
                 format!("Clash API HTTP {status}"),
                 status,
                 unsupported,
             ));
         }
-        let mut size = buffer.len() - head_len;
-        if size > MAX_DOCUMENT_BYTES {
-            return Err(MetricsApiError::new("Clash API document exceeds limit"));
-        }
-        loop {
-            if body_complete(&buffer[head_len..], content_length, chunked) {
-                break;
+        let body = if chunked {
+            read_chunked(&mut reader)?
+        } else if let Some(length) = content_length {
+            if length > MAX_DOCUMENT_BYTES as u64 {
+                return Err(document_limit());
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(MetricsApiError::new("Clash API deadline exceeded"));
+            let mut body = vec![0; length as usize];
+            reader.read_exact(&mut body).map_err(read_error)?;
+            body
+        } else {
+            let mut body = Vec::new();
+            reader
+                .take(MAX_DOCUMENT_BYTES as u64 + 1)
+                .read_to_end(&mut body)
+                .map_err(read_error)?;
+            if body.len() > MAX_DOCUMENT_BYTES {
+                return Err(document_limit());
             }
-            if self.closed.load(Ordering::SeqCst) {
-                return Err(MetricsApiError::new("stopped"));
-            }
-            let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
-            let wanted = ((MAX_DOCUMENT_BYTES + 1).saturating_sub(size)).min(65536);
-            match read_more(stream, &mut buffer, wanted) {
-                Ok(0) => break,
-                Ok(_) => {
-                    size = buffer.len() - head_len;
-                    if size > MAX_DOCUMENT_BYTES {
-                        return Err(MetricsApiError::new("Clash API document exceeds limit"));
-                    }
-                }
-                Err(err) => return Err(MetricsApiError::new(io_reason(&err))),
-            }
-        }
-        let body = &buffer[head_len..];
-        if chunked && !body.ends_with(b"0\r\n\r\n") {
-            return Err(MetricsApiError::new("Clash API unavailable (IncompleteRead)"));
-        }
-        let document: Value = match serde_json::from_slice(body) {
+            body
+        };
+        let document: Value = match serde_json::from_slice(&body) {
             Ok(value) => value,
-            Err(_) => return Err(MetricsApiError::new("Clash API unavailable (JSONDecodeError)")),
+            Err(_) => {
+                return Err(MetricsApiError::new(
+                    "Clash API unavailable (JSONDecodeError)",
+                ));
+            }
         };
         if !document.is_object() {
             return Err(MetricsApiError::new("Invalid Clash API document"));
@@ -226,7 +227,10 @@ fn io_reason(err: &std::io::Error) -> String {
 }
 
 fn find_head_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|w| w == b"\r\n\r\n").map(|pos| pos + 4)
+    buffer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
 }
 
 /// `(status, content_length, chunked)` parsed from the response head.
@@ -244,36 +248,115 @@ fn parse_head(buffer: &[u8]) -> Result<(u16, Option<u64>, bool), MetricsApiError
     let mut content_length = None;
     let mut chunked = false;
     for line in lines {
-        let Some((name, value)) = line.split_once(':') else { continue };
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
         if name == "content-length" {
             content_length = value.parse().ok();
-        } else if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+        } else if name == "transfer-encoding" && value.eq_ignore_ascii_case("chunked") {
             chunked = true;
         }
     }
     Ok((status, content_length, chunked))
 }
 
-fn read_more(stream: &mut TcpStream, buffer: &mut Vec<u8>, max: usize) -> std::io::Result<usize> {
-    if max == 0 {
-        return Ok(0);
-    }
-    let mut chunk = vec![0u8; max];
-    let size = stream.read(&mut chunk)?;
-    buffer.extend_from_slice(&chunk[..size]);
-    Ok(size)
+const MAX_FRAMING_BYTES: usize = 64 * 1024;
+
+struct DeadlineReader<'a> {
+    stream: &'a mut TcpStream,
+    closed: &'a AtomicBool,
+    deadline: Instant,
 }
 
-fn body_complete(body: &[u8], content_length: Option<u64>, chunked: bool) -> bool {
-    if let Some(length) = content_length {
-        return body.len() as u64 >= length;
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(io::Error::other("stopped"));
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        self.stream.read(buf)
     }
-    if chunked {
-        return body.ends_with(b"0\r\n\r\n");
+}
+
+fn read_error(err: io::Error) -> MetricsApiError {
+    if err.kind() == io::ErrorKind::UnexpectedEof {
+        MetricsApiError::new("Clash API unavailable (IncompleteRead)")
+    } else {
+        MetricsApiError::new(io_reason(&err))
     }
-    false
+}
+
+fn document_limit() -> MetricsApiError {
+    MetricsApiError::new("Clash API document exceeds limit")
+}
+
+fn framed_line(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, MetricsApiError> {
+    let mut line = Vec::new();
+    reader
+        .take(limit as u64)
+        .read_until(b'\n', &mut line)
+        .map_err(read_error)?;
+    if !line.ends_with(b"\r\n") {
+        return Err(MetricsApiError::new(
+            "Invalid or incomplete Clash HTTP framing",
+        ));
+    }
+    Ok(line)
+}
+
+fn chunk_length(line: &[u8]) -> Result<u64, MetricsApiError> {
+    let size = line[..line.len() - 2]
+        .split(|byte| *byte == b';')
+        .next()
+        .unwrap_or_default();
+    if size.is_empty() || !size.iter().all(u8::is_ascii_hexdigit) {
+        return Err(MetricsApiError::new("Invalid Clash HTTP chunk size"));
+    }
+    std::str::from_utf8(size)
+        .ok()
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .ok_or_else(|| MetricsApiError::new("Invalid Clash HTTP chunk size"))
+}
+
+fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, MetricsApiError> {
+    let mut body = Vec::new();
+    let mut framing = MAX_FRAMING_BYTES;
+    loop {
+        let line = framed_line(reader, framing)?;
+        framing -= line.len();
+        let size = chunk_length(&line)?;
+        if size == 0 {
+            loop {
+                let trailer = framed_line(reader, framing)?;
+                framing -= trailer.len();
+                if trailer == b"\r\n" {
+                    return Ok(body);
+                }
+            }
+        }
+        if size > (MAX_DOCUMENT_BYTES - body.len()) as u64 {
+            return Err(document_limit());
+        }
+        if framing < 2 {
+            return Err(MetricsApiError::new("Excessive Clash HTTP chunk framing"));
+        }
+        framing -= 2;
+        let start = body.len();
+        body.resize(start + size as usize, 0);
+        reader.read_exact(&mut body[start..]).map_err(read_error)?;
+        let mut ending = [0; 2];
+        reader.read_exact(&mut ending).map_err(read_error)?;
+        if ending != *b"\r\n" {
+            return Err(MetricsApiError::new("Invalid Clash HTTP chunk ending"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -296,11 +379,40 @@ mod tests {
     #[test]
     fn reads_authenticated_document() {
         let port = serve_once(
-            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"delay\": 42}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"delay\": 42}",
         );
         let client = ClashApiClient::new(port, "s3cret");
         let document = client.get("/proxies/x/delay", 2.0).unwrap();
         assert_eq!(document["delay"], 42);
+    }
+
+    #[test]
+    fn reads_chunked_json_with_extensions_and_trailers() {
+        let port = serve_once(concat!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n",
+            "9;fixture=test\r\n{\"delay\":\r\n",
+            "3\r\n42}\r\n",
+            "0\r\nX-Fixture: complete\r\n\r\n",
+        ));
+        let client = ClashApiClient::new(port, "fixture");
+        assert_eq!(client.get("/connections", 2.0).unwrap()["delay"], 42);
+    }
+
+    #[test]
+    fn incomplete_chunked_document_does_not_count_as_a_sample() {
+        let port = serve_once(concat!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "2\r\n{}\r\n",
+        ));
+        let client = ClashApiClient::new(port, "fixture");
+        assert!(client.get("/connections", 2.0).is_err());
+    }
+
+    #[test]
+    fn enforces_payload_and_framing_bounds() {
+        assert!(read_chunked(&mut &b"400001\r\n"[..]).is_err());
+        assert!(read_chunked(&mut &b"2\r\n{}x\r0\r\n\r\n"[..]).is_err());
+        assert!(framed_line(&mut &b"abcd\r\n"[..], 4).is_err());
     }
 
     #[test]
@@ -322,8 +434,14 @@ mod tests {
             "Clash API authentication unavailable"
         );
         let client = ClashApiClient::new(19090, "secret");
-        assert_eq!(client.get("//x", 1.0).unwrap_err().reason, "Invalid loopback API target");
-        assert_eq!(client.get("x", 1.0).unwrap_err().reason, "Invalid loopback API target");
+        assert_eq!(
+            client.get("//x", 1.0).unwrap_err().reason,
+            "Invalid loopback API target"
+        );
+        assert_eq!(
+            client.get("x", 1.0).unwrap_err().reason,
+            "Invalid loopback API target"
+        );
     }
 
     #[test]

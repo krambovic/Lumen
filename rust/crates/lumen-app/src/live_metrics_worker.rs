@@ -277,23 +277,30 @@ async fn run(
             && sampled_at - last_process >= process_interval
         {
             let stats = match options.mode {
-                MetricsMode::Singbox => connections.as_ref().map(|document| {
-                    collect_process_stats(
-                        options.clash_api_port,
-                        &options.clash_api_secret,
-                        Some(document),
-                        outbound_graph.as_ref(),
-                        Some(tracking_epoch),
-                        Some(&CollectorServices(&control.clash)),
-                    )
-                }),
+                MetricsMode::Singbox => connections
+                    .as_ref()
+                    .filter(|document| document["connections"].is_array())
+                    .map(|document| {
+                        collect_process_stats(
+                            options.clash_api_port,
+                            &options.clash_api_secret,
+                            Some(document),
+                            outbound_graph.as_ref(),
+                            Some(tracking_epoch),
+                            Some(&CollectorServices(&control.clash)),
+                        )
+                    }),
                 MetricsMode::Xray => process_totals.collect(
                     get_proxy_connections(options.socks_port, options.http_port),
                     monotonic_seconds(),
                 ),
                 MetricsMode::Unsupported => None,
             };
-            last_process = monotonic_seconds();
+            // Missing connection data is not an empty process list and should
+            // not postpone the retry for another full process sampling period.
+            if options.mode != MetricsMode::Singbox || stats.is_some() {
+                last_process = monotonic_seconds();
+            }
             stats
         } else {
             None
@@ -482,6 +489,7 @@ mod tests {
         let port = listener.local_addr()?.port();
         let (record, mut requests) = mpsc::unbounded_channel();
         let server = tokio::spawn(async move {
+            let mut connection_polls = 0;
             loop {
                 let (mut stream, _) = listener.accept().await?;
                 let request = read_request(&mut stream).await?;
@@ -491,22 +499,34 @@ mod tests {
                     return io::Result::Ok(());
                 }
                 let body = match path.split('?').next().unwrap() {
-                    "/connections" => r#"{"uploadTotal":11,"downloadTotal":31,"connections":[]}"#,
+                    "/connections" => {
+                        connection_polls += 1;
+                        if connection_polls == 1 {
+                            r#"{"uploadTotal":11,"downloadTotal":31}"#
+                        } else {
+                            r#"{"uploadTotal":21,"downloadTotal":51,"connections":[]}"#
+                        }
+                    }
                     "/proxies" => {
                         r#"{"proxies":{"proxy":{"type":"VLESS"},"backup":{"type":"Trojan"}}}"#
                     }
                     "/proxies/proxy/delay" | "/proxies/backup/delay" => r#"{"delay":12}"#,
                     other => panic!("unexpected request: {other}"),
                 };
-                stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                            body.len()
-                        )
-                        .as_bytes(),
+                let response = if path == "/connections" {
+                    let (first, second) = body.split_at(16);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n",
+                        first.len(),
+                        second.len(),
                     )
-                    .await?;
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                stream.write_all(response.as_bytes()).await?;
             }
         });
         let mut worker = LiveMetricsWorker::start(LiveMetricsOptions {
@@ -515,7 +535,7 @@ mod tests {
             clash_api_secret: "test-secret".into(),
             interval: Duration::from_millis(250),
             health_interval: Duration::from_secs(60),
-            process_stats_enabled: false,
+            process_stats_enabled: true,
             profile: MetricsProfile {
                 id: "first".into(),
                 ..Default::default()
@@ -547,7 +567,6 @@ mod tests {
             outbound_tag: "backup".into(),
             ..Default::default()
         });
-        worker.set_process_stats_enabled(true);
         let second = tokio::time::timeout(Duration::from_secs(4), async {
             loop {
                 let sample = worker.samples.recv().await.unwrap();
@@ -560,6 +579,10 @@ mod tests {
         worker.join()?;
         server.abort();
         assert!(second.process_stats.is_some());
+        assert_eq!(
+            (second.upload_total, second.download_total),
+            (Some(21), Some(51))
+        );
         let mut paths = Vec::new();
         while let Ok(path) = requests.try_recv() {
             paths.push(path);
