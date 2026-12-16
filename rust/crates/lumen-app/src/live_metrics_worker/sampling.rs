@@ -56,13 +56,59 @@ pub(super) fn thread_cpu_seconds() -> f64 {
 }
 
 pub(super) fn xray_totals(stats: &Stats, tags: &[String]) -> Option<(u64, u64)> {
-    tags.iter().try_fold((0_u64, 0_u64), |(up, down), tag| {
-        let upload =
-            u64::try_from(*stats.get(&format!("inbound>>>{tag}>>>traffic>>>uplink"))?).ok()?;
-        let download =
-            u64::try_from(*stats.get(&format!("inbound>>>{tag}>>>traffic>>>downlink"))?).ok()?;
-        Some((up.checked_add(upload)?, down.checked_add(download)?))
-    })
+    let mut totals: Option<(u64, u64)> = None;
+    for tag in tags {
+        let upload = stats.get(&format!("inbound>>>{tag}>>>traffic>>>uplink"));
+        let download = stats.get(&format!("inbound>>>{tag}>>>traffic>>>downlink"));
+        let (upload, download) = match (upload, download) {
+            // Xray may not have registered either counter for an unused inbound.
+            (None, None) => continue,
+            (Some(&upload), Some(&download)) => {
+                (u64::try_from(upload).ok()?, u64::try_from(download).ok()?)
+            }
+            // Do not turn half a sample into a false zero in the other direction.
+            _ => return None,
+        };
+        let (up, down) = totals.unwrap_or_default();
+        totals = Some((up.checked_add(upload)?, down.checked_add(download)?));
+    }
+    totals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xray_tun_rates_ignore_unused_proxy_inbounds() {
+        let tags = [
+            "socks-in".to_owned(),
+            "http-in".to_owned(),
+            "tun-in".to_owned(),
+        ];
+        let mut stats = Stats::from([
+            ("inbound>>>tun-in>>>traffic>>>uplink".into(), 110),
+            ("inbound>>>tun-in>>>traffic>>>downlink".into(), 250),
+            ("inbound>>>health>>>traffic>>>uplink".into(), 1000),
+        ]);
+        assert_eq!(xray_totals(&stats, &tags), Some((110, 250)));
+        let mut previous = None;
+        assert_eq!(
+            sample_rates(&mut previous, xray_totals(&stats, &tags), 5.0),
+            (0.0, 0.0)
+        );
+        *stats
+            .get_mut("inbound>>>tun-in>>>traffic>>>uplink")
+            .unwrap() += 20;
+        *stats
+            .get_mut("inbound>>>tun-in>>>traffic>>>downlink")
+            .unwrap() += 100;
+        assert_eq!(
+            sample_rates(&mut previous, xray_totals(&stats, &tags), 7.0),
+            (10.0, 50.0)
+        );
+        assert_eq!(xray_totals(&stats, &tags[..2]), None);
+    }
 }
 
 pub(super) fn sample_rates(

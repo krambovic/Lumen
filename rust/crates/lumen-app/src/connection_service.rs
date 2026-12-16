@@ -9,6 +9,7 @@ use lumen_core::routing_presets::{normalize_regional_preset, preset_requires_reg
 use lumen_engines::core_resource_updater::regional_geodata_installed;
 use lumen_engines::singbox::operations as singbox;
 use lumen_engines::xray::operations::{self as xray, SessionCapture, XrayRuntimeConfigView};
+use lumen_engines::xray::tun::XRAY_TUN_INBOUND_TAG;
 use lumen_platform::process_conflicts::scan_network_conflicts;
 use lumen_platform::startup::is_process_elevated;
 use serde_json::Value;
@@ -216,7 +217,11 @@ fn connect_inner(controller: &mut impl ConnectionController, allow_during_reconn
         let capture = SessionCapture {
             socks_port: Some(runtime.socks_port()),
             http_port: Some(runtime.http_port()),
-            xray_inbound_tags: Some(runtime.inbound_tags().to_vec()),
+            xray_inbound_tags: Some(xray_session_inbound_tags(
+                runtime.inbound_tags(),
+                runtime.config(),
+                tun,
+            )),
             ping_host: runtime.ping_host().into(),
             ping_port: runtime.ping_port(),
             health_proxy_url: runtime.health_proxy_url().into(),
@@ -240,6 +245,22 @@ fn connect_inner(controller: &mut impl ConnectionController, allow_during_reconn
     controller.save();
     controller.start_traffic_session(&label, &core);
     true
+}
+
+fn xray_session_inbound_tags(tags: &[String], config: &Value, tun: bool) -> Vec<String> {
+    let mut tags = tags.to_vec();
+    // The launcher adds its TUN inbound after the base metrics tags were collected.
+    if tun
+        && !tags.iter().any(|tag| tag == XRAY_TUN_INBOUND_TAG)
+        && config["inbounds"].as_array().is_some_and(|inbounds| {
+            inbounds.iter().any(|inbound| {
+                inbound["tag"] == XRAY_TUN_INBOUND_TAG && inbound["protocol"] == "tun"
+            })
+        })
+    {
+        tags.push(XRAY_TUN_INBOUND_TAG.into());
+    }
+    tags
 }
 
 fn capture_base(controller: &impl RuntimeController, tun: bool) -> SessionCapture {
@@ -758,6 +779,27 @@ mod tests {
             assert!(fast);
             self.event("zapret stop");
         }
+    }
+
+    #[test]
+    fn captures_xray_tun_tag_from_final_runtime_config() {
+        let tags = vec!["socks-in".to_owned()];
+        let mut config = json!({"inbounds": [{"tag": "socks-in", "protocol": "socks"}]});
+        assert_eq!(xray_session_inbound_tags(&tags, &config, true), tags);
+        lumen_engines::xray::tun::apply_xray_tun(
+            &mut config,
+            &AppSettings::default(),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(xray_session_inbound_tags(&tags, &config, false), tags);
+        let final_tags = xray_session_inbound_tags(&tags, &config, true);
+        assert_eq!(final_tags, ["socks-in", "tun-in"]);
+        assert_eq!(
+            xray_session_inbound_tags(&final_tags, &config, true),
+            final_tags
+        );
     }
 
     #[test]
