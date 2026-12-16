@@ -6,6 +6,48 @@
 
 use std::time::Duration;
 
+/// Keep the hidden first frame at the initial pose. A tray launch can
+/// spend hours there, so only start the clock once the window is visible.
+#[derive(Default)]
+pub(super) struct StartupReveal {
+    started_at: Option<f64>,
+    level: f32,
+}
+
+impl StartupReveal {
+    const SECONDS: f64 = 0.260;
+
+    pub fn shown(&self) -> bool {
+        self.started_at.is_some()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.shown() && self.level >= 1.0
+    }
+
+    /// Returns true only while a visible window needs another animation frame.
+    pub fn advance(&mut self, now: f64, visible: bool, animated: bool) -> bool {
+        if visible {
+            self.started_at.get_or_insert(now);
+        }
+        if !animated {
+            self.level = 1.0;
+        } else if let Some(start) = self.started_at {
+            let progress = ((now - start) / Self::SECONDS) as f32;
+            self.level = self.level.max(super::motion::ease_out_cubic(progress));
+        }
+        visible && self.level < 1.0
+    }
+
+    pub fn opacity(&self) -> f32 {
+        0.16 + 0.84 * self.level
+    }
+
+    pub fn scale(&self) -> f32 {
+        0.985 + 0.015 * self.level
+    }
+}
+
 /// What `WindowReveal` used to do to the QQuickWindow.
 pub trait RevealSink {
     /// `window.setOpacity(value)`; 1.0 means fully revealed.
@@ -132,6 +174,34 @@ pub const REVEAL_FALLBACK_DELAY: Duration = Duration::from_millis(500);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_waits_for_visibility_and_never_replays() {
+        let mut reveal = StartupReveal::default();
+        assert!(!reveal.advance(10.0, false, true));
+        assert!(!reveal.shown());
+        let initial = (reveal.opacity(), reveal.scale());
+        assert!(reveal.advance(500.0, true, true));
+        assert_eq!((reveal.opacity(), reveal.scale()), initial);
+        assert!(reveal.advance(500.1, true, true));
+        assert!(reveal.opacity() > initial.0 && reveal.opacity() < 1.0);
+        assert!(reveal.scale() > initial.1 && reveal.scale() < 1.0);
+        assert!(!reveal.advance(500.26, true, true));
+        assert!(!reveal.advance(501.0, false, true));
+        assert!(!reveal.advance(502.0, true, true));
+        assert_eq!((reveal.opacity(), reveal.scale()), (1.0, 1.0));
+    }
+
+    #[test]
+    fn disabling_motion_finishes_startup_immediately() {
+        let mut reveal = StartupReveal::default();
+        assert!(!reveal.advance(0.0, false, false));
+        assert!(!reveal.shown());
+        assert_eq!((reveal.opacity(), reveal.scale()), (1.0, 1.0));
+        assert!(!reveal.advance(1.0, true, false));
+        assert!(reveal.shown());
+        assert!(!reveal.advance(1.01, true, true));
+    }
 
     /// The `_Window` double from test_window_reveal.py.
     #[derive(Default)]

@@ -239,7 +239,7 @@ pub fn run() -> i32 {
         .with_min_inner_size([APP_MINIMUM_WIDTH as f32, APP_MINIMUM_HEIGHT as f32])
         // WindowReveal: show only after the first frame painted.
         .with_visible(false)
-        .with_active(true)
+        .with_active(!start_in_tray)
         .with_inner_size([fitted_width, fitted_height])
         .with_position([fitted_x, fitted_y]);
     #[cfg(windows)]
@@ -341,8 +341,7 @@ pub struct ShellApp {
     page_events: std::collections::VecDeque<UiEvent>,
     page_state: pages::PageState,
     onboarding: onboarding::Onboarding,
-    /// The window has been on screen; the onboarding waits for it.
-    window_shown_once: bool,
+    startup: reveal::StartupReveal,
     /// Frame timestamps on the vblank grid (see `frame_clock.rs`).
     frame_clock: frame_clock::FrameClock,
     /// Scripted comparison input (`LUMEN_PREVIEW_INPUT`) and its start time.
@@ -411,7 +410,7 @@ impl ShellApp {
             page_events: std::collections::VecDeque::new(),
             page_state: pages::PageState::default(),
             onboarding: onboarding::Onboarding::default(),
-            window_shown_once: false,
+            startup: reveal::StartupReveal::default(),
             frame_clock: frame_clock::FrameClock::default(),
             #[cfg(debug_assertions)]
             preview_input: preview_input::PreviewInput::from_env().map(|input| (None, input)),
@@ -542,6 +541,10 @@ impl ShellApp {
 
     /// `_activate_window`: reveal + the Win32 foreground transfer.
     fn activate_window(&mut self) {
+        #[cfg(windows)]
+        if std::mem::take(&mut self.start_in_tray) {
+            win_native::cloak_tray_startup(false);
+        }
         self.request_reveal(true);
         win_native::activate_shell_window();
     }
@@ -686,8 +689,15 @@ impl ShellApp {
             self.bridge.handle_deep_link(&link);
         }
         // A logon autostart stays hidden until the user asks for the window.
-        if !(self.start_in_tray && self.tray.is_some()) {
+        if self.start_in_tray && self.tray.is_some() {
+            // eframe shows the root window after the first buffer swap.
+            // Override that default in the same frame's viewport output.
+            #[cfg(windows)]
+            win_native::cloak_tray_startup(true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
             self.request_reveal(false);
+            ctx.request_repaint();
         }
         if let Some(name) = update_ready_name(&std::env::args().collect::<Vec<_>>()) {
             self.pending_update_ack = Some((ctx.cumulative_frame_nr(), name));
@@ -929,7 +939,7 @@ impl ShellApp {
                 // Rail metrics (Main.qml railVisualWidth).
                 let rail_width = self.rail_visual_width(ctx, theme);
                 // The panels belong to `appChrome` and settle with it.
-                let (settle_opacity, settle_scale) = Self::chrome_settle(ctx, theme);
+                let (settle_opacity, settle_scale) = self.chrome_settle(ctx, theme);
                 let settle = self.chrome_transform(ctx, settle_scale);
                 let rail_rect = settle.mul_rect(Rect::from_min_size(
                     egui::pos2(full.left(), full.top() + title_height),
@@ -978,7 +988,7 @@ impl ShellApp {
                 // Title bar background.
                 let title_rect =
                     Rect::from_min_size(full.min, Vec2::new(full.width(), title_height));
-                painter.rect_filled(title_rect, 0.0, theme.chrome_panel);
+                painter.rect_filled(title_rect, 0.0, theme.chrome_panel.gamma_multiply(self.startup.opacity()));
             });
     }
 
@@ -1007,10 +1017,10 @@ impl ShellApp {
     /// Main.qml `chromeSettleAnim`: `appChrome` goes from 0.35 opacity and a
     /// 0.975 scale to 1 over 900 ms (OutQuint) when the onboarding card
     /// starts closing. Returns `(opacity, scale)`.
-    fn chrome_settle(ctx: &egui::Context, theme: &theme::Theme) -> (f32, f32) {
+    fn chrome_settle(&self, ctx: &egui::Context, theme: &theme::Theme) -> (f32, f32) {
         let id = egui::Id::unique(CHROME_SETTLE);
         let Some(start) = ctx.data(|data| data.get_temp::<f64>(id)) else {
-            return (1.0, 1.0);
+            return (self.startup.opacity(), self.startup.scale());
         };
         let elapsed = (ctx.input(|input| input.time) - start) as f32;
         if theme.anim_fast == 0 || elapsed >= 0.9 {
@@ -1041,6 +1051,7 @@ impl ShellApp {
             .fixed_pos(egui::Pos2::ZERO)
             .default_size(size)
             .show(ctx, |ui| {
+                ui.multiply_opacity(self.startup.opacity());
                 let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
 
                 // Drag region under everything (later widgets take priority).
@@ -1127,7 +1138,7 @@ impl ShellApp {
         let title_height = self.title_bar_height(ctx);
         let rail_height = ctx.viewport_rect().height() - title_height;
 
-        let (settle_opacity, settle_scale) = Self::chrome_settle(ctx, theme);
+        let (settle_opacity, settle_scale) = self.chrome_settle(ctx, theme);
         ctx.set_transform_layer(
             egui::LayerId::new(egui::Order::Middle, egui::Id::unique("lumen-rail")),
             self.chrome_transform(ctx, settle_scale),
@@ -1286,7 +1297,7 @@ impl ShellApp {
         // page change therefore cross-fades the old page out under the new
         // one, and both Behaviors retarget from their current value.
         let current = self.navigation.current;
-        let (chrome_opacity, settle_scale) = Self::chrome_settle(ctx, theme);
+        let (chrome_opacity, settle_scale) = self.chrome_settle(ctx, theme);
         let settle = self.chrome_transform(ctx, settle_scale);
         let stack_id = egui::Id::unique("lumen-page-stack");
         for page in Page::ALL {
@@ -1692,6 +1703,15 @@ impl eframe::App for ShellApp {
         theme::apply_visuals(ctx, &theme);
         fluent_menu::publish_theme(ctx, &theme);
 
+        // Use the same sample for the panels, page, rail and title bar.
+        // Leave the native window and its DWM backdrop at their final bounds.
+        if !self.startup.finished() {
+            let visible = self.window_visible(ctx);
+            let now = ctx.input(|input| input.time);
+            if self.startup.advance(now, visible, theme.anim_fast > 0) {
+                ctx.request_repaint();
+            }
+        }
         self.paint_chrome(ctx, root, &theme);
         self.paint_title_bar(ctx, &theme);
         self.paint_rail(ctx, &theme);
@@ -1701,10 +1721,7 @@ impl eframe::App for ShellApp {
         self.paint_drop_overlay(ctx, &theme);
         let title_layer =
             egui::LayerId::new(egui::Order::Middle, egui::Id::unique("lumen-titlebar"));
-        if !self.window_shown_once {
-            self.window_shown_once = self.window_visible(ctx);
-        }
-        if self.onboarding.render(ctx, &theme, &mut self.bridge, title_layer, self.window_shown_once) {
+        if self.onboarding.render(ctx, &theme, &mut self.bridge, title_layer, self.startup.shown()) {
             // Main.qml `onClosingStarted`: show the dashboard and restart
             // `chromeSettleAnim` so it arrives while the card dissolves.
             self.navigation.current = Page::Dashboard;

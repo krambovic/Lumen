@@ -720,6 +720,21 @@ pub fn hide_main_window(title: &str) {
     let _ = title;
 }
 
+/// Keep the compositor from presenting eframe's automatic first show
+/// during a tray launch, even for the interval before Visible(false).
+#[cfg(windows)]
+pub(super) fn cloak_tray_startup(hidden: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    if let Some(hwnd) = find_main_window(APP_NAME) {
+        let value = i32::from(hidden);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd, DWMWA_CLOAK, (&value as *const i32).cast(), size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
 pub fn find_main_window(title: &str) -> Option<windows::Win32::Foundation::HWND> {
     #[cfg(windows)]
     unsafe {
