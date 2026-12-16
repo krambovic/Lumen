@@ -235,6 +235,97 @@ fn normalize_state_paths(mut state: AppState) -> AppState {
     state
 }
 
+fn valid_backup_node(node: &Value) -> bool {
+    let outbound = &node["outbound"];
+    if node
+        .get("outbound")
+        .is_some_and(|value| !value.is_object() && !value.is_null())
+    {
+        return false;
+    }
+    // Complete configs can use selectors or endpoints without a single host.
+    if let Some(kind @ ("xray_config" | "singbox_config")) = outbound["protocol"].as_str() {
+        return ["outbounds", "endpoints"].iter().any(|key| {
+            outbound[kind][*key].as_array().is_some_and(|list| {
+                !list.is_empty()
+                    && list
+                        .iter()
+                        .all(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+            })
+        });
+    }
+    let has_server = node["server"]
+        .as_str()
+        .is_some_and(|v| !v.trim().is_empty());
+    let port = match &node["port"] {
+        Value::String(value) => value.trim().parse::<u16>().ok(),
+        value => value.as_u64().and_then(|n| u16::try_from(n).ok()),
+    };
+    if outbound["protocol"] == "masque"
+        && outbound["singbox"]["profile"]["id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        return true;
+    }
+    has_server
+        && port.is_some_and(|p| p > 0)
+        && (node["scheme"]
+            .as_str()
+            .is_some_and(|v| !v.trim().is_empty())
+            || node["link"].as_str().is_some_and(|v| !v.trim().is_empty())
+            || outbound.as_object().is_some_and(|v| !v.is_empty()))
+}
+
+fn valid_backup(payload: &Value) -> bool {
+    let Some(nodes) = payload["nodes"].as_array() else {
+        return false;
+    };
+    if !payload["settings"].is_object() || !nodes.iter().all(valid_backup_node) {
+        return false;
+    }
+    match payload.get("schema_version") {
+        Some(version)
+            if !matches!(
+                version.as_i64(),
+                Some(1..=crate::constants::STATE_SCHEMA_VERSION)
+            ) =>
+        {
+            return false;
+        }
+        // Legacy copies may lack a schema number. Require some profile data
+        // before treating an empty list as an intentional empty restore.
+        None if nodes.is_empty()
+            && !payload["routing"].is_object()
+            && !payload["subscriptions"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty()) =>
+        {
+            return false;
+        }
+        _ => (),
+    }
+    if ["routing", "security", "applied_migrations"]
+        .iter()
+        .any(|key| payload.get(*key).is_some_and(|v| !v.is_object()))
+    {
+        return false;
+    }
+    if let Some(records) = payload.get("subscriptions") {
+        let Some(records) = records.as_array() else {
+            return false;
+        };
+        if !records.iter().all(|record| {
+            record["url"]
+                .as_str()
+                .is_some_and(|url| crate::deeplinks::validate_subscription_url(url).is_ok())
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
 fn default_state() -> AppState {
     let mut state = AppState::default();
     state.routing = build_routing_preset(&state.routing, ROUTING_PRESET_BLOCKED);
@@ -737,17 +828,12 @@ impl StateStorage {
         Ok(())
     }
 
-    pub fn export_backup(&self, path: &Path, passphrase: &str) -> Result<(), StateLoadError> {
-        self.export_snapshot(&self.load()?, path, passphrase)
+    pub fn export_backup(&self, path: &Path) -> Result<(), StateLoadError> {
+        self.export_snapshot(&self.load()?, path)
     }
 
     /// Export the caller's consistent snapshot, including edits not yet on disk.
-    pub fn export_snapshot(
-        &self,
-        state: &AppState,
-        path: &Path,
-        passphrase: &str,
-    ) -> Result<(), StateLoadError> {
+    pub fn export_snapshot(&self, state: &AppState, path: &Path) -> Result<(), StateLoadError> {
         let destination = resolved_file(path)?;
         for live in self.candidates() {
             if same_path(&resolved_file(&live)?, &destination) {
@@ -756,12 +842,7 @@ impl StateStorage {
                 ));
             }
         }
-        let encoding = if passphrase.is_empty() {
-            StateEncoding::Plain
-        } else {
-            StateEncoding::Passphrase
-        };
-        let content = self.encode_state(state, encoding, passphrase)?;
+        let content = Self::serialize_state(state)?;
         Self::atomic_write_path(path, &content)?;
         Ok(())
     }
@@ -769,6 +850,7 @@ impl StateStorage {
     pub fn import_backup(&self, path: &Path, passphrase: &str) -> Result<AppState, StateLoadError> {
         let raw = fs::read_to_string(path)
             .map_err(|e| StateLoadError::Corrupt(e.to_string()))?
+            .trim_start_matches('\u{feff}')
             .trim()
             .to_string();
         let payload: Value = if is_passphrase_encrypted(&raw) {
@@ -782,6 +864,13 @@ impl StateStorage {
         } else {
             serde_json::from_str(&raw).map_err(|e| StateLoadError::Corrupt(e.to_string()))?
         };
+        // AppState::from_dict is intentionally permissive for old profiles.
+        // Never allow its defaults to turn unrelated JSON into a restore.
+        if !valid_backup(&payload) {
+            return Err(StateLoadError::Corrupt(
+                "Некорректная резервная копия Lumen".into(),
+            ));
+        }
         Ok(normalize_state_paths(AppState::from_dict(&payload)))
     }
 
@@ -961,7 +1050,32 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn export_uses_supplied_snapshot_password_and_atomic_replacement() {
+    fn backup_validation_rejects_broken_records_and_keeps_legacy_profiles() {
+        use serde_json::json;
+        assert!(valid_backup(&AppState::default().to_dict()));
+        assert!(!valid_backup(&json!({"settings":{}, "nodes":[]})));
+        for node in [
+            json!({}),
+            json!({"scheme":"vless","server":"","port":443}),
+            json!({"scheme":"vless","server":"host","port":65536}),
+            json!({"server":"host","port":0}),
+            json!({"outbound":{"protocol":"xray_config","xray_config":{}}}),
+        ] {
+            assert!(!valid_backup(&json!({"settings":{}, "nodes":[node]})));
+        }
+        let mut backup = json!({"settings":{}, "nodes":[
+            {"scheme":"vless","server":"host","port":"443"},
+            {"outbound":{"protocol":"singbox_config","singbox_config":{"outbounds":[{"type":"selector"}]}}}
+        ],"subscriptions":[{"url":"https://example.test/sub"}]});
+        assert!(valid_backup(&backup));
+        for record in [json!({}), json!({"url":"bad"}), json!({"url":42})] {
+            backup["subscriptions"] = json!([record]);
+            assert!(!valid_backup(&backup));
+        }
+    }
+
+    #[test]
+    fn plain_export_and_legacy_encrypted_import() {
         let temp = tempfile::tempdir().unwrap();
         let store = StateStorage::new(temp.path().join("test.enc"));
         let path = temp.path().join("export.enc");
@@ -974,11 +1088,27 @@ mod snapshot_tests {
         assert!(error.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "old export");
         store
-            .export_snapshot(&snapshot("synthetic-profile"), &path, "fixture")
+            .export_snapshot(&snapshot("synthetic-profile"), &path)
             .unwrap();
         let raw = fs::read_to_string(&path).unwrap();
-        assert!(is_passphrase_encrypted(&raw));
-        assert!(!raw.contains("synthetic-profile"));
+        assert!(raw.contains("synthetic-profile"));
+        assert_eq!(
+            store.import_backup(&path, "").unwrap().manual_groups,
+            ["synthetic-profile"]
+        );
+        for invalid in [
+            r#"{"foo":"bar"}"#,
+            r#"{"settings":{},"nodes":[1]}"#,
+            r#"{"settings":{},"nodes":[],"schema_version":999}"#,
+            "[]",
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(store.import_backup(&path, "").is_err());
+        }
+        let legacy = store
+            .protected_payload(&raw, StateEncoding::Passphrase, "fixture")
+            .unwrap();
+        fs::write(&path, legacy).unwrap();
         assert!(matches!(
             store.import_backup(&path, "wrong"),
             Err(StateLoadError::WrongPassphrase)
@@ -999,7 +1129,7 @@ mod snapshot_tests {
         fs::write(&store.state_file, "preserve").unwrap();
         for candidate in store.candidates() {
             let alias = folder.join("..").join(candidate.file_name().unwrap());
-            assert!(store.export_snapshot(&snapshot("new"), &alias, "").is_err());
+            assert!(store.export_snapshot(&snapshot("new"), &alias).is_err());
         }
         assert_eq!(fs::read_to_string(&store.state_file).unwrap(), "preserve");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);

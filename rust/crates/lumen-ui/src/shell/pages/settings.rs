@@ -1196,7 +1196,7 @@ impl SettingsPage {
                 theme,
                 "\u{e74e}",
                 "Резервная копия",
-                "Экспорт и импорт настроек и серверов",
+                "Копия содержит серверы, ссылки и пароли в открытом виде",
                 |ui| {
                     // Right-to-left row: QML order is Экспорт, Импорт.
                     if ghost_glyph(ui, theme, "\u{e8b7}", "Импорт") {
@@ -1208,7 +1208,7 @@ impl SettingsPage {
                         self.file_error = pick(
                             &tr("Импорт резервной копии", &[]),
                             &filter,
-                            |path| self.backup = Some(BackupDialog::new(path, true)),
+                            |path| self.backup = Some(BackupDialog::new(path, bridge)),
                         );
                     }
                     if ghost_glyph(ui, theme, "\u{e74e}", "Экспорт") {
@@ -1217,7 +1217,7 @@ impl SettingsPage {
                                 &tr("Сохранить резервную копию", &[]),
                                 "lumen-backup.json",
                             ),
-                            |path| self.backup = Some(BackupDialog::new(path, false)),
+                            |path| bridge.export_backup(&path),
                         );
                     }
                 },
@@ -1339,53 +1339,46 @@ impl SettingsPage {
     fn backup_dialog(&mut self, ctx: &Context, theme: &Theme, bridge: &mut AppBridge, hooks: &mut super::ShellHooks) {
         use crate::shell::fluent_dialog::{DialogAction, FluentDialog};
         let Some(dialog) = self.backup.as_mut() else { return };
-        let importing = dialog.importing;
-        let blocked = importing && hooks.config_draft_pending;
-        let label = if importing { "Импортировать" } else { "Экспортировать" };
+        let blocked = hooks.config_draft_pending;
+        let label = if dialog.preview.is_some() { "Импортировать" } else { "Открыть" };
         let action = FluentDialog::new("profile-backup", tr("Резервная копия", &[]), 490.0)
             .ok(tr(label, &[]))
-            .ok_enabled(!blocked && dialog.ready())
+            .ok_enabled(!blocked && (dialog.preview.is_some() || (dialog.encrypted && !dialog.password.is_empty())))
             .show(ctx, theme, |ui| {
                 ui.label(dialog.path.file_name().unwrap_or_default().to_string_lossy().as_ref());
                 if blocked {
-                    ui.colored_label(theme.danger, "Сначала сохраните или отмените правки в разделе «Конфиги».");
+                    ui.colored_label(theme.danger, tr("Сначала сохраните или отмените правки в разделе «Конфиги».", &[]));
                     return;
                 }
-                if importing {
-                    ui.label("Текущий профиль будет заменён. Введите пароль копии или оставьте поле пустым для открытого файла.");
-                } else {
-                    ui.label("Задайте отдельный пароль для резервной копии. Он понадобится для импорта.");
-                    if ui.checkbox(&mut dialog.plain, "Экспортировать без шифрования").changed() {
-                        dialog.password.clear();
-                        dialog.confirm.clear();
+                if let Some(state) = &dialog.preview {
+                    ui.label(tr("Текущий профиль будет заменён. Серверов — {nodes}, подписок — {subs}.",
+                        &[("nodes", &state.nodes.len().to_string()), ("subs", &state.subscriptions.len().to_string())]));
+                    let current = bridge.settings();
+                    let new = &state.settings;
+                    if new.launch_on_startup != current.launch_on_startup
+                        || new.launch_in_tray_on_startup != current.launch_in_tray_on_startup
+                        || new.always_run_as_admin != current.always_run_as_admin
+                    {
+                        ui.checkbox(&mut dialog.restore_windows, tr("Восстановить автозапуск и запуск от администратора", &[]));
                     }
+                } else if dialog.encrypted {
+                    ui.add(TextEdit::singleline(&mut dialog.password).password(true).hint_text(tr("Пароль копии", &[])));
                 }
-                if dialog.plain {
-                    ui.colored_label(theme.danger,
-                        "В файле будут видны серверы, ссылки подписок и сохранённые пароли. Храните его в защищённом месте.");
-                } else {
-                    ui.add(TextEdit::singleline(&mut dialog.password).password(true).hint_text("Пароль копии"));
-                    if !importing {
-                        ui.add(TextEdit::singleline(&mut dialog.confirm).password(true).hint_text("Повторите пароль"));
-                        if !dialog.confirm.is_empty() && dialog.password != dialog.confirm {
-                            ui.colored_label(theme.danger, "Пароли не совпадают");
-                        }
-                    }
+                if let Some(error) = &dialog.error {
+                    ui.colored_label(theme.danger, error);
                 }
             });
-        if action == DialogAction::Accept && !blocked && dialog.ready() {
-            if importing {
-                if !bridge.import_backup(&dialog.path, &dialog.password) {
-                    dialog.password.clear();
-                    return;
+        if action == DialogAction::Accept && !blocked {
+            if let Some(state) = &dialog.preview {
+                if bridge.restore_backup((**state).clone(), dialog.restore_windows) {
+                    hooks.profile_imported = true;
+                    self.subscription = None;
+                    self.dns = None;
+                    self.backup = None;
                 }
-                hooks.profile_imported = true;
-                self.subscription = None;
-                self.dns = None;
-            } else {
-                bridge.export_backup(&dialog.path, if dialog.plain { "" } else { &dialog.password });
+            } else if dialog.encrypted {
+                dialog.read(bridge);
             }
-            self.backup = None;
         } else if action == DialogAction::Reject {
             self.backup = None;
         }
@@ -1419,19 +1412,36 @@ impl SettingsPage {
 
 struct BackupDialog {
     path: std::path::PathBuf,
-    importing: bool,
-    plain: bool,
+    preview: Option<Box<lumen_core::models::AppState>>,
+    restore_windows: bool,
+    encrypted: bool,
     password: String,
-    confirm: String,
+    error: Option<String>,
 }
 
 impl BackupDialog {
-    fn new(path: std::path::PathBuf, importing: bool) -> Self {
-        Self { path, importing, plain: false, password: String::new(), confirm: String::new() }
+    fn new(path: std::path::PathBuf, bridge: &AppBridge) -> Self {
+        let mut dialog = Self {
+            path, preview: None, restore_windows: false, encrypted: false,
+            password: String::new(), error: None,
+        };
+        dialog.read(bridge);
+        dialog
     }
 
-    fn ready(&self) -> bool {
-        self.importing || self.plain || (!self.password.is_empty() && self.password == self.confirm)
+    fn read(&mut self, bridge: &AppBridge) {
+        use lumen_core::storage::StateLoadError;
+        self.error = None;
+        match bridge.preview_backup(&self.path, &self.password) {
+            Ok(state) => self.preview = Some(Box::new(state)),
+            Err(StateLoadError::PassphraseRequired) => self.encrypted = true,
+            Err(StateLoadError::WrongPassphrase) => self.error = Some(tr("Неверный пароль", &[])),
+            Err(error) => {
+                self.encrypted = false;
+                self.error = Some(tr(&error.to_string(), &[]));
+            }
+        }
+        self.password.clear();
     }
 }
 
@@ -2894,20 +2904,6 @@ fn file_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn backup_export_requires_matching_passwords_or_explicit_plain_consent() {
-        let mut dialog = BackupDialog::new("sample.json".into(), false);
-        assert!(!dialog.ready());
-        dialog.password = "synthetic".into();
-        assert!(!dialog.ready());
-        dialog.confirm = dialog.password.clone();
-        assert!(dialog.ready());
-        dialog.confirm.clear();
-        dialog.plain = true;
-        assert!(dialog.ready());
-        assert!(BackupDialog::new("sample.json".into(), true).ready());
-    }
 
     fn frames(transition: &mut TabTransition, displayed: &mut usize, tab: usize, from: f64, to: f64) -> (f32, f32) {
         let mut last = (1.0, 0.0);

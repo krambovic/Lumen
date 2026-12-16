@@ -80,10 +80,13 @@ fn audit_import_switches_snapshot_and_deadlines_after_a_pending_save() {
     b.subscriptions = vec![serde_json::json!({"id":"fixture","url":"https://test.invalid/"})];
     b.settings.subscription_auto_update_minutes = 30;
     let backup = root.path().join("backup.json");
-    c.storage.export_snapshot(&b, &backup, "").unwrap();
+    b.settings.launch_on_startup = true;
+    c.storage.export_snapshot(&b, &backup).unwrap();
     let mut events = c.subscribe();
     let before = Instant::now();
-    assert!(c.import_backup(&backup, ""));
+    let preview = c.preview_backup(&backup, "").unwrap();
+    assert!(c.restore_backup(preview, false));
+    assert!(!c.state.settings.launch_on_startup);
     assert_eq!(c.profile_generation, 1);
     assert_eq!(c.state.manual_groups, b.manual_groups);
     assert_eq!(c.storage.load().unwrap().manual_groups, b.manual_groups);
@@ -104,6 +107,26 @@ fn audit_import_switches_snapshot_and_deadlines_after_a_pending_save() {
     settings.subscription_auto_update_minutes = 60;
     c.update_settings(settings);
     assert!(c.subscriptions.auto_refresh_deadline().unwrap() >= before + Duration::from_secs(3600));
+}
+
+#[test]
+fn imported_legacy_dns_survives_reload() {
+    let _guard = crate::test_support::CONSENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut c, root) = test_controller();
+    c.load_state = LoadState::Loaded;
+    let file = root.path().join("legacy.json");
+    std::fs::write(&file, r#"{"settings":{},"nodes":[],"routing":{
+        "dns_proxy_server":"custom.example","dns_fake_enabled":true,
+        "dns_bootstrap_servers":["9.9.9.9"],"dns_hijack_enabled":false}}"#).unwrap();
+    let preview = c.preview_backup(&file, "").unwrap();
+    assert!(c.restore_backup(preview, false));
+    let before = c.state.routing.to_dict();
+    assert_eq!(before["dns_proxy_server"], "custom.example");
+    assert_eq!(before["dns_fake_enabled"], true);
+    assert_eq!(before["dns_hijack_enabled"], false);
+    assert_eq!(before["dns_bootstrap_servers"][0], "9.9.9.9");
+    assert!(c.load());
+    assert_eq!(c.state.routing.to_dict(), before);
 }
 
 #[test]
@@ -141,13 +164,11 @@ fn audit_export_uses_unsaved_snapshot_without_mutating_the_profile() {
     c.state.manual_groups = vec!["new".into()];
     c.schedule_save();
     let backup = root.path().join("backup.enc");
-    c.export_backup(&backup, "fixture-password");
-    assert!(c.storage.import_backup(&backup, "").is_err());
-    assert!(!c.import_backup(&backup, "wrong-password"));
+    c.export_backup(&backup);
     assert_eq!(c.profile_generation, 0);
     assert_eq!(c.state.manual_groups, vec!["new"]);
     assert!(c.timers.save_pending);
-    assert_eq!(c.storage.import_backup(&backup, "fixture-password").unwrap().manual_groups, c.state.manual_groups);
+    assert_eq!(c.storage.import_backup(&backup, "").unwrap().manual_groups, c.state.manual_groups);
     assert_eq!(c.storage.load().unwrap().manual_groups, vec!["saved"]);
 }
 
@@ -336,14 +357,13 @@ fn repeated_connection_failures_collapse_until_the_window_passes() {
 }
 
 #[test]
-fn dns_defaults_migration_runs_once_and_resets_fields() {
+fn dns_defaults_migration_runs_once_and_preserves_explicit_fields() {
     let mut state = AppState::default();
     state.routing.dns_mode = "custom".into();
     state.routing.dns_bootstrap_servers = vec!["9.9.9.9".into()];
     assert!(apply_dns_defaults_update_once(&mut state));
-    let defaults = lumen_core::models::RoutingSettings::default();
-    assert_eq!(state.routing.dns_mode, defaults.dns_mode);
-    assert_eq!(state.routing.dns_bootstrap_servers, defaults.dns_bootstrap_servers);
+    assert_eq!(state.routing.dns_mode, "custom");
+    assert_eq!(state.routing.dns_bootstrap_servers, ["9.9.9.9"]);
     assert!(!apply_dns_defaults_update_once(&mut state));
     assert!(
         state

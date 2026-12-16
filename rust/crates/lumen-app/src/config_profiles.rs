@@ -110,7 +110,8 @@ pub(crate) fn relative_display(path: &Path) -> String {
 }
 
 pub(crate) fn read_profile_text(path: &Path) -> io::Result<String> {
-    let text = fs::read_to_string(path)?;
+    let mut text = fs::read_to_string(path)?;
+    if text.starts_with('\u{feff}') { text.remove(0); }
     if text.contains('\r') {
         Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
@@ -125,10 +126,11 @@ pub(crate) fn write_profile_text(path: &Path, text: &str) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     let mut staged = tempfile::NamedTempFile::new_in(directory)?;
     if cfg!(windows) {
-        staged.write_all(text.replace('\n', "\r\n").as_bytes())?;
+        staged.write_all(text.replace("\r\n", "\n").replace('\n', "\r\n").as_bytes())?;
     } else {
         staged.write_all(text.as_bytes())?;
     }
+    staged.as_file().sync_all()?;
     staged.persist(path)?;
     Ok(())
 }

@@ -111,6 +111,24 @@ fn confirm_update_ready(name: &str) {
     }
 }
 
+fn confirm_local_copy() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
+        };
+        use windows::core::w;
+        MessageBoxW(
+            None,
+            w!("Папка portable доступна только для чтения. Открыть отдельную копию профиля в AppData на этом компьютере? При первом запуске туда скопируются настройки и конфиги. Дальнейшие изменения останутся на этом компьютере."),
+            w!("Lumen"),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// Port of `main_qml.main()`. Returns the process exit code.
 pub fn run() -> i32 {
     // The rendering backend is fixed to glow (OpenGL) at compile time.
@@ -141,7 +159,14 @@ pub fn run() -> i32 {
             }
         };
 
-    if let Err(error) = lumen_core::constants::prepare_data_dir() {
+    let mut declined = false;
+    if let Err(error) = lumen_core::constants::prepare_data_dir_with(|| {
+        declined = !confirm_local_copy();
+        !declined
+    }) {
+        if declined {
+            return 0;
+        }
         eprintln!("Lumen: profile preparation failed: {error}");
         #[cfg(windows)]
         unsafe {

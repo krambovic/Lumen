@@ -96,12 +96,22 @@ pub fn init_data_dir() -> &'static PathBuf {
 
 /// Explicit primary-instance startup step, never called by probes or helpers.
 pub fn prepare_data_dir() -> std::io::Result<()> {
-    let target = init_data_dir();
-    if *target != crate::paths::resolve_data_dir(base_dir(), &install_data_dir(), APP_NAME) {
-        return Err(std::io::Error::other("profile directory changed during startup"));
-    }
-    let prepared = crate::paths::prepare_data_dir(base_dir(), &install_data_dir(), APP_NAME)?;
-    if *target != prepared {
+    prepare_data_dir_with(|| false)
+}
+
+pub fn prepare_data_dir_with(confirm_local_copy: impl FnOnce() -> bool) -> std::io::Result<()> {
+    let install = install_data_dir();
+    let prepared = match crate::paths::prepare_data_dir(base_dir(), &install, APP_NAME) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+            && crate::paths::portable_marker_present(base_dir())
+            && !crate::paths::is_writable(&install)
+            && crate::storage::StateStorage::new(install.join("state.enc")).has_pending_state()
+            && confirm_local_copy() => {
+                crate::paths::local_portable_copy(&install, &crate::paths::user_data_dir(APP_NAME))?
+            }
+        result => result?,
+    };
+    if DATA_DIR.get_or_init(|| prepared.clone()) != &prepared {
         return Err(std::io::Error::other("unexpected profile migration target"));
     }
     Ok(())

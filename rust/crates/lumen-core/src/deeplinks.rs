@@ -35,7 +35,7 @@ fn first_query_value(query: &[(String, Vec<String>)], keys: &[&str]) -> String {
     String::new()
 }
 
-fn validate_subscription_url(value: &str) -> Result<String, DeepLinkError> {
+pub(crate) fn validate_subscription_url(value: &str) -> Result<String, DeepLinkError> {
     let target = value.trim().to_string();
     if target.is_empty() || target.chars().count() > MAX_DEEP_LINK_LENGTH {
         return Err(DeepLinkError("subscription URL is empty or too long".to_string()));

@@ -3180,13 +3180,18 @@ impl AppBridge {
 
     /// Python `exportBackup` minus the Qt file dialog (the shell passes the
     /// destination path).
-    pub fn export_backup(&mut self, path: &Path, passphrase: &str) {
-        self.controller.lock().export_backup(path, passphrase);
+    pub fn export_backup(&mut self, path: &Path) {
+        self.controller.lock().export_backup(path);
     }
 
-    /// Python `importBackup` minus the Qt file dialog.
-    pub fn import_backup(&mut self, path: &Path, passphrase: &str) -> bool {
-        if !self.controller.lock().import_backup(path, passphrase) {
+    pub fn preview_backup(&self, path: &Path, password: &str)
+        -> Result<lumen_core::models::AppState, lumen_core::storage::StateLoadError>
+    {
+        self.controller.lock().preview_backup(path, password)
+    }
+
+    pub fn restore_backup(&mut self, state: lumen_core::models::AppState, restore_windows: bool) -> bool {
+        if !self.controller.lock().restore_backup(state, restore_windows) {
             return false;
         }
         self.filter_text.clear();

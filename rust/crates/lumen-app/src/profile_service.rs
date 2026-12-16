@@ -313,7 +313,7 @@ impl ProfileService {
                 self.get_active_template_path(&session.state.settings, engine)
             };
             if let Some(template) = template {
-                write_profile_text(&resolved, &read_profile_text(&template)?)?;
+                Self::replace_from_template(&resolved, &read_profile_text(&template)?)?;
                 self.set_active(session, engine, Location::Template, &template, false)?;
             } else {
                 let default = default_template_text(
@@ -321,7 +321,7 @@ impl ProfileService {
                     engine.default_name(),
                     engine.directory(),
                 )?;
-                write_profile_text(&resolved, &default)?;
+                Self::replace_from_template(&resolved, &default)?;
             }
         }
         self.set_active(session, engine, Location::Config, &resolved, true)?;
@@ -358,6 +358,8 @@ impl ProfileService {
         );
         // Read first. Failed selection must not alter either active path.
         let text = read_profile_text(&resolved)?;
+        let (valid, reason) = validate_json_text(&text);
+        ensure!(valid, "{reason}");
         let matching = self.matching_template(engine, &resolved)?;
         if let Some(template) = matching {
             self.set_active(session, engine, Location::Template, &template, true)?;

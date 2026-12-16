@@ -199,6 +199,12 @@ fn migrate_legacy_data(source: &Path, target: &Path) -> io::Result<()> {
         return Ok(());
     }
     let entries = inventory(source)?;
+    if !entries
+        .values()
+        .any(|entry| matches!(entry, Entry::File(_)))
+    {
+        return Ok(());
+    }
     fs::create_dir_all(target)?;
     let _ = metadata(target)?;
     let (src, dst) = (fs::canonicalize(source)?, fs::canonicalize(target)?);
@@ -214,6 +220,18 @@ fn migrate_legacy_data(source: &Path, target: &Path) -> io::Result<()> {
         None => String::new(),
     };
     let id = snapshot_id(&src, &entries);
+    let source_id = migration_source_id(&src);
+    // Older builds also issued receipts for empty directories. Those
+    // receipts must not prevent the first real profile from being imported.
+    let empty_id = snapshot_id(&src, &Inventory::new());
+    let was_empty = old.lines().any(|line| line.trim() == empty_id);
+    let previously_imported = !was_empty && old.lines().any(|line| line.trim() == source_id);
+    if old.lines().any(|line| line.trim() == id) {
+        if !previously_imported {
+            write_marker(&marker, &format!("{old}\n{source_id}"))?;
+        }
+        return Ok(());
+    }
     let archive = Path::new(MIGRATION_CONFLICTS_DIR).join(&id);
     let mut copied = Vec::new();
     // A recoverable first save is already a profile. Do not mix in legacy
@@ -225,7 +243,10 @@ fn migrate_legacy_data(source: &Path, target: &Path) -> io::Result<()> {
     // Keep the live version in place and archive every different incoming version.
     for (relative, entry) in &entries {
         let live = target.join(relative);
-        let reserved = relative.starts_with(NAME_MIGRATION_MARKER)
+        // Later revisions of a migrated source belong in the archive. A
+        // missing live file may have been deliberately deleted by the user.
+        let reserved = (previously_imported && !live.try_exists()?)
+            || relative.starts_with(NAME_MIGRATION_MARKER)
             || relative.starts_with(MIGRATION_CONFLICTS_DIR)
             || (has_profile && profile_files.contains(&live) && !live.try_exists()?);
         let destination = if !reserved && place_entry(source, target, relative, entry)? {
@@ -248,15 +269,14 @@ fn migrate_legacy_data(source: &Path, target: &Path) -> io::Result<()> {
             return Err(io::Error::other("migration destination changed"));
         }
     }
-    if !old.lines().any(|line| line.trim() == id) {
-        let mut ids: Vec<_> = old
-            .lines()
-            .map(str::trim)
-            .filter(|s| is_migration_id(s))
-            .collect();
-        ids.push(&id);
-        write_marker(&marker, &ids.join("\n"))?;
-    }
+    let mut ids: Vec<_> = old
+        .lines()
+        .map(str::trim)
+        .filter(|s| is_migration_id(s) && *s != empty_id && *s != source_id)
+        .collect();
+    ids.push(&source_id);
+    ids.push(&id);
+    write_marker(&marker, &ids.join("\n"))?;
     // No implicit cleanup. The untouched source is the recoverable original.
     Ok(())
 }
@@ -342,24 +362,78 @@ pub fn resolve_data_dir(base_dir: &Path, install_data_dir: &Path, app_name: &str
     }
 }
 
+/// A read-only portable profile can be used from a dedicated local copy
+/// after confirmation. Never merge it into the installed application's profile.
+pub(crate) fn local_portable_copy(source: &Path, local: &Path) -> io::Result<PathBuf> {
+    let source = source.canonicalize()?;
+    let parent = local.join("portable-profiles");
+    let target = parent.join(migration_source_id(&source));
+    if metadata(&target)?.is_none() {
+        fs::create_dir_all(&parent)?;
+        let stage = tempfile::tempdir_in(&parent)?;
+        let store = StateStorage::new(source.join("state.enc"));
+        for file in store
+            .candidates()
+            .into_iter()
+            .chain([source.join("traffic_history.json")])
+        {
+            if metadata(&file)?.is_some() {
+                let name = Path::new(file.file_name().unwrap());
+                place_entry(&source, stage.path(), name, &Entry::File(digest(&file)?))?;
+            }
+        }
+        for name in ["configs", "templates"] {
+            let from = source.join(name);
+            if metadata(&from)?.is_some() {
+                copy_tree(&from, &stage.path().join(name))?;
+            }
+        }
+        if !StateStorage::new(stage.path().join("state.enc")).has_pending_state() {
+            return Err(io::Error::other("missing portable profile"));
+        }
+        fs::rename(stage.path(), &target)?;
+    }
+    if !is_writable(&target) || !StateStorage::new(target.join("state.enc")).has_pending_state() {
+        return Err(io::Error::other("local portable profile unavailable"));
+    }
+    Ok(target)
+}
+
 /// Run explicitly at startup. Failure must not silently select a fresh profile.
 pub fn prepare_data_dir(base: &Path, install_data: &Path, app_name: &str) -> io::Result<PathBuf> {
-    let target = resolve_data_dir(base, install_data, app_name);
+    let mut target = resolve_data_dir(base, install_data, app_name);
     if !is_writable(&target) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "profile directory not writable",
-        ));
+        // Never silently switch away from a portable profile, even a
+        // recoverable temporary one. Support read-only media with no profile.
+        if target == install_data
+            && !StateStorage::new(target.join("state.enc")).has_pending_state()
+        {
+            target = user_data_dir(app_name);
+        }
+        if target == install_data || !is_writable(&target) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "profile directory not writable",
+            ));
+        }
     }
+    let existing = StateStorage::new(target.join("state.enc")).has_pending_state();
+    let migrate = |result: io::Result<()>| match result {
+        Err(error) if existing => {
+            eprintln!("Lumen: skipped legacy migration: {error}");
+            Ok(())
+        }
+        other => other,
+    };
     if target == install_data {
-        migrate_legacy_roots_near(base, &target)?;
+        migrate(migrate_legacy_roots_near(base, &target))?;
     } else {
         let bases = user_bases();
         if bases.is_empty() {
-            migrate_from(&home_dir(), true, &target)?;
+            migrate(migrate_from(&home_dir(), true, &target))?;
         }
         for base in bases {
-            migrate_from(&base, false, &target)?;
+            migrate(migrate_from(&base, false, &target))?;
         }
         seed_user_data(install_data, &target).map_err(|e| io::Error::other(e.to_string()))?;
     }
@@ -372,14 +446,19 @@ pub fn seed_user_data(src: &Path, dst: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     fs::create_dir_all(dst)?;
-    for sub in ["templates", "configs"] {
-        let source = src.join(sub);
-        let target = dst.join(sub);
-        if source.is_dir() && !target.exists() {
-            copy_tree(&source, &target)?;
-        }
+    let configs = src.join("configs");
+    if configs.is_dir() && !dst.join("configs").exists() {
+        copy_tree(&configs, &dst.join("configs"))?;
     }
     refresh_pristine_singbox_default(src, dst);
+    if let Err(error) = seed_template_updates(&src.join("templates"), &dst.join("templates")) {
+        if !StateStorage::new(dst.join("state.enc")).has_pending_state() {
+            return Err(error.into());
+        }
+        // A locked optional template must not block opening a working profile.
+        // Leave the receipt unchanged so the next start retries the update.
+        eprintln!("Lumen: template refresh deferred: {error}");
+    }
     for name in ["state.enc", "traffic_history.json"] {
         let source = src.join(name);
         let target = dst.join(name);
@@ -394,6 +473,73 @@ pub fn seed_user_data(src: &Path, dst: &Path) -> anyhow::Result<()> {
         {
             return Err(io::Error::other("seed destination conflict").into());
         }
+    }
+    Ok(())
+}
+
+/// Installed builds keep templates in the user profile. Offer changed factory
+/// files beside the originals, never replace active configs or edited templates.
+fn seed_template_updates(src: &Path, dst: &Path) -> io::Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)?;
+    metadata(dst)?;
+    let entries = inventory(src)?;
+    let receipt = dst.with_file_name(".lumen_template_offers_v1");
+    let previous = if metadata(&receipt)?.is_some() {
+        fs::read_to_string(&receipt)?
+    } else {
+        String::new()
+    };
+    let mut offered = previous
+        .lines()
+        .filter(|s| is_migration_id(s))
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    let initial_count = offered.len();
+    for (relative, entry) in entries {
+        let Entry::File(hash) = &entry else { continue };
+        if relative.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let mut version = Sha256::new();
+        version.update(relative.as_os_str().as_encoded_bytes());
+        version.update(hash);
+        let id = format!("{:x}", version.finalize());
+        if offered.contains(&id) {
+            continue;
+        }
+        let source = src.join(&relative);
+        if !serde_json::from_slice::<serde_json::Value>(&fs::read(&source)?)
+            .is_ok_and(|value| value.is_object())
+        {
+            continue;
+        }
+        offered.insert(id);
+        if place_entry(src, dst, &relative, &entry)? {
+            continue;
+        }
+        let tag = hash[..6]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let alternate = relative.with_extension(format!("updated-{tag}.json"));
+        if ensure_subdir(dst, alternate.parent().unwrap_or(Path::new("")))?
+            && metadata(&dst.join(&alternate))?.is_none()
+        {
+            let mut input = fs::File::open(source)?;
+            let mut output = tempfile::NamedTempFile::new_in(dst)?;
+            io::copy(&mut input, &mut output)?;
+            output.as_file().sync_all()?;
+            output.persist_noclobber(dst.join(alternate))?;
+        }
+    }
+    if offered.len() != initial_count {
+        write_marker(
+            &receipt,
+            &offered.into_iter().collect::<Vec<_>>().join("\n"),
+        )?;
     }
     Ok(())
 }
@@ -497,11 +643,15 @@ mod tests {
         fs::create_dir_all(source.join("empty")).unwrap();
         let old = source.join("state.enc");
         fs::write(&old, "first").unwrap();
+        fs::write(source.join("deleted.json"), "{}").unwrap();
         assert_eq!(resolve_data_dir(&base, &target, "Lumen"), target);
         assert!(!target.exists());
         prepare_data_dir(&base, &target, "Lumen").unwrap();
         assert_eq!(fs::read_to_string(&old).unwrap(), "first");
         assert!(target.join("empty").is_dir());
+        fs::remove_file(target.join("deleted.json")).unwrap();
+        prepare_data_dir(&base, &target, "Lumen").unwrap();
+        assert!(!target.join("deleted.json").exists());
         let live = target.join("state.enc");
         fs::write(&live, "current").unwrap();
         for version in ["second", "third", "third"] {
@@ -509,6 +659,7 @@ mod tests {
             prepare_data_dir(&base, &target, "Lumen").unwrap();
             assert_eq!(fs::read_to_string(&old).unwrap(), version);
             assert_eq!(fs::read_to_string(&live).unwrap(), "current");
+            assert!(!target.join("deleted.json").exists());
         }
         let mut saved: Vec<_> = fs::read_dir(target.join(MIGRATION_CONFLICTS_DIR))
             .unwrap()
@@ -516,6 +667,50 @@ mod tests {
             .collect();
         saved.sort();
         assert_eq!(saved, ["second", "third"]);
+    }
+
+    #[test]
+    fn read_only_portable_copy_is_isolated_and_resumes_local_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("portable");
+        let local = tmp.path().join("installed");
+        fs::create_dir_all(source.join("configs")).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        fs::write(source.join("state.enc"), "original").unwrap();
+        fs::write(source.join("configs/custom.json"), "{}").unwrap();
+        fs::write(local.join("state.enc"), "installed").unwrap();
+        let copy = local_portable_copy(&source, &local).unwrap();
+        assert_eq!(
+            fs::read_to_string(copy.join("state.enc")).unwrap(),
+            "original"
+        );
+        assert!(copy.join("configs/custom.json").is_file());
+        fs::write(copy.join("state.enc"), "edit").unwrap();
+        assert_eq!(local_portable_copy(&source, &local).unwrap(), copy);
+        assert_eq!(fs::read_to_string(copy.join("state.enc")).unwrap(), "edit");
+        assert_eq!(
+            fs::read_to_string(source.join("state.enc")).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            fs::read_to_string(local.join("state.enc")).unwrap(),
+            "installed"
+        );
+    }
+
+    #[test]
+    fn broken_legacy_directory_does_not_block_an_existing_profile() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let base = sandbox.path().join("Lumen");
+        let target = base.join("data");
+        let old = sandbox.path().join(LEGACY_APP_NAMES[0]).join("data");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, "not a directory").unwrap();
+        fs::write(base.join("portable"), "").unwrap();
+        assert!(prepare_data_dir(&base, &target, "Lumen").is_err());
+        fs::write(target.join("state.enc"), "{}").unwrap();
+        assert_eq!(prepare_data_dir(&base, &target, "Lumen").unwrap(), target);
     }
 
     #[test]
@@ -534,6 +729,114 @@ mod tests {
             assert!(!target.join("state.enc").exists());
             assert_eq!(fs::read_to_string(&pending).unwrap(), "new");
             fs::remove_file(pending).unwrap();
+        }
+    }
+
+    #[test]
+    fn template_update_keeps_user_copy_and_active_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("install");
+        let dst = tmp.path().join("user");
+        let name = "templates/xray/default.json";
+        fs::create_dir_all(src.join("templates/xray")).unwrap();
+        fs::create_dir_all(dst.join("templates/xray")).unwrap();
+        fs::create_dir_all(dst.join("configs/xray")).unwrap();
+        fs::write(src.join(name), r#"{"version":2}"#).unwrap();
+        fs::write(dst.join(name), r#"{"user":true}"#).unwrap();
+        fs::write(dst.join("configs/xray/default.json"), "active").unwrap();
+        for _ in 0..2 {
+            seed_user_data(&src, &dst).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(dst.join(name)).unwrap(),
+            r#"{"user":true}"#
+        );
+        assert_eq!(fs::read_dir(dst.join("templates/xray")).unwrap().count(), 2);
+        assert_eq!(
+            fs::read_to_string(dst.join("configs/xray/default.json")).unwrap(),
+            "active"
+        );
+    }
+
+    #[test]
+    fn deleted_factory_offer_only_returns_for_a_new_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("install");
+        let dst = tmp.path().join("user");
+        for dir in [&src, &dst] {
+            fs::create_dir_all(dir.join("templates")).unwrap();
+        }
+        fs::write(dst.join("templates/default.json"), "{}").unwrap();
+        let factory = src.join("templates/default.json");
+        fs::write(&factory, r#"{"version":1}"#).unwrap();
+        seed_user_data(&src, &dst).unwrap();
+        let offered = fs::read_dir(dst.join("templates"))
+            .unwrap()
+            .flatten()
+            .find(|f| f.file_name().to_string_lossy().contains(".updated-"))
+            .unwrap()
+            .path();
+        fs::remove_file(&offered).unwrap();
+        fs::write(src.join("templates/another.json"), "{}").unwrap();
+        seed_user_data(&src, &dst).unwrap();
+        assert!(!offered.exists());
+        fs::remove_file(dst.join("templates/another.json")).unwrap();
+        fs::write(factory, r#"{"version":2}"#).unwrap();
+        seed_user_data(&src, &dst).unwrap();
+        assert_eq!(fs::read_dir(dst.join("templates")).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_template_never_blocks_profile_and_is_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("install");
+        let dst = tmp.path().join("user");
+        for dir in [&src, &dst] {
+            fs::create_dir_all(dir.join("templates")).unwrap();
+        }
+        fs::write(dst.join("state.enc"), "{}").unwrap();
+        fs::write(src.join("templates/default.json"), r#"{"new":true}"#).unwrap();
+        let path = dst.join("templates/default.json");
+        fs::write(&path, "{}").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
+        seed_user_data(&src, &dst).unwrap();
+        assert!(!dst.join(".lumen_template_offers_v1").exists());
+        drop(lock);
+        seed_user_data(&src, &dst).unwrap();
+        assert_eq!(fs::read_dir(dst.join("templates")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn empty_legacy_root_does_not_consume_first_migration() {
+        for prior_receipt in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("old");
+            let dst = tmp.path().join("user");
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dst).unwrap();
+            migrate_legacy_data(&src, &dst).unwrap();
+            assert!(!dst.join(NAME_MIGRATION_MARKER).exists());
+            if prior_receipt {
+                let root = src.canonicalize().unwrap();
+                write_marker(
+                    &dst.join(NAME_MIGRATION_MARKER),
+                    &format!(
+                        "{}\n{}",
+                        migration_source_id(&root),
+                        snapshot_id(&root, &Inventory::new())
+                    ),
+                )
+                .unwrap();
+            }
+            fs::write(src.join("state.enc"), "first").unwrap();
+            migrate_legacy_data(&src, &dst).unwrap();
+            assert_eq!(fs::read_to_string(dst.join("state.enc")).unwrap(), "first");
         }
     }
 

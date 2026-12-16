@@ -32,6 +32,7 @@ struct Editor {
     active_config: String,
     active_template: String,
     has_template: bool,
+    template_differs: bool,
     level: String,
     message: String,
     jump_to: Option<usize>,
@@ -52,6 +53,7 @@ impl Editor {
                 .unwrap_or_default(),
             active_config: field(state, "activeConfig").into(),
             active_template: field(state, "activeTemplate").into(),
+            template_differs: state["templateDiffers"].as_bool().unwrap_or(false),
             has_template: state["hasTemplate"].as_bool().unwrap_or(false),
             level: field(state, "statusLevel").into(),
             message: field(state, "statusMessage").into(),
@@ -377,6 +379,13 @@ fn sources(
                 action = Some(Replace::Reset);
             }
         });
+        if editor.templates.iter().any(|entry| field(entry, "value").contains(".updated-")
+            && field(entry, "value") != editor.active_template)
+        {
+            ui.label(tr("В списке шаблонов доступна отдельная версия из поставки Lumen.", &[]));
+        } else if editor.template_differs {
+            ui.label(tr("Сохранённый конфиг отличается от шаблона. Сброс заменит его содержимое.", &[]));
+        }
     });
     action
 }

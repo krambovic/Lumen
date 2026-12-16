@@ -199,6 +199,10 @@ pub fn build_state(
         "fileLabel": file_label,
         "templateLabel": tpl_path.as_ref().map(|path| path.to_string_lossy().replace('\\', "/")).unwrap_or_default(),
         "hasTemplate": tpl_path.is_some(),
+        "templateDiffers": tpl_path.as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|template| serde_json::from_str::<Value>(&template).ok())
+            .is_some_and(|template| serde_json::from_str::<Value>(text).ok().as_ref() != Some(&template)),
         "configItems": list_profile_items(controller, core, "config"),
         "templateItems": list_profile_items(controller, core, "template"),
         "activeConfig": active_relative(controller, core, "config"),

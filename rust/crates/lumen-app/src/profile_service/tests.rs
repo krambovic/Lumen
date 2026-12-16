@@ -242,3 +242,21 @@ fn existing_config_needs_no_default_and_failed_read_keeps_the_selection() -> Res
     assert_eq!(fixture.state.settings.xray_config_file, "edited.json");
     Ok(())
 }
+
+#[test]
+fn invalid_selection_or_template_does_not_replace_active_config() -> Result<()> {
+    for engine in [ProfileEngine::Singbox, ProfileEngine::Xray] {
+        let mut fixture = Fixture::new()?;
+        let dir = engine.directory();
+        fixture.put(&format!("configs/{dir}/broken.json"), "[]")?;
+        fixture.put(&format!("templates/{dir}/broken.json"), "{")?;
+        let original = fixture.state.settings.to_dict();
+        assert!(fixture.call(|s, session| s.load_config_text(session, engine, Path::new("broken"))).is_err());
+        assert!(fixture.call(|s, session| s.import_template(session, engine, Path::new("broken"))).is_err());
+        assert_eq!(fixture.state.settings.to_dict(), original);
+        let path = fixture.put(&format!("configs/{dir}/bom.json"), "\u{feff}{}\r\n")?;
+        let (_, text) = fixture.call(|s, session| s.load_config_text(session, engine, &path))?;
+        assert_eq!(text, "{}\n");
+    }
+    Ok(())
+}

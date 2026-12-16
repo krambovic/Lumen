@@ -8,7 +8,7 @@ use parking_lot::{Condvar, Mutex};
 
 use lumen_core::constants::{APP_VERSION, DIAGNOSTICS_UPLOAD_URL};
 use lumen_core::link_parser::repair_node_outbound_from_link;
-use lumen_core::models::{AppSettings, AppState, RoutingSettings};
+use lumen_core::models::{AppSettings, AppState};
 use lumen_core::routing_presets::{
     ROUTING_PRESET_BLOCKED, build_routing_preset, normalize_regional_preset,
     normalize_routing_preset_for_region, repair_builtin_preset_service_routes,
@@ -31,32 +31,12 @@ pub enum LoadState {
 const DNS_DEFAULTS_MIGRATION_KEY: &str = "recommended_dns_defaults_2026_07";
 const MASQUE_DIRECT_MIGRATION_KEY: &str = "masque_direct_outbound_v1";
 
-/// Apply the new DNS profile once without touching nodes or other user data.
+/// RoutingSettings::from_dict supplies defaults for omitted DNS fields.
+/// Record the migration without replacing explicit user choices.
 pub fn apply_dns_defaults_update_once(state: &mut AppState) -> bool {
-    if state
-        .applied_migrations
-        .get(DNS_DEFAULTS_MIGRATION_KEY)
-        .copied()
-        .unwrap_or(false)
-    {
+    if state.applied_migrations.get(DNS_DEFAULTS_MIGRATION_KEY) == Some(&true) {
         return false;
     }
-    let defaults = RoutingSettings::default();
-    state.routing.dns_mode = defaults.dns_mode.clone();
-    state.routing.dns_bootstrap_server = defaults.dns_bootstrap_server.clone();
-    state.routing.dns_bootstrap_servers = defaults.dns_bootstrap_servers.clone();
-    state.routing.dns_bootstrap_type = defaults.dns_bootstrap_type.clone();
-    state.routing.dns_bootstrap_strategy = defaults.dns_bootstrap_strategy.clone();
-    state.routing.dns_proxy_server = defaults.dns_proxy_server.clone();
-    state.routing.dns_proxy_servers = defaults.dns_proxy_servers.clone();
-    state.routing.dns_proxy_type = defaults.dns_proxy_type.clone();
-    state.routing.dns_proxy_strategy = defaults.dns_proxy_strategy.clone();
-    state.routing.dns_fake_enabled = defaults.dns_fake_enabled;
-    state.routing.dns_hijack_enabled = defaults.dns_hijack_enabled;
-    state.routing.dns_parallel_query = defaults.dns_parallel_query;
-    state.routing.dns_optimistic_cache = defaults.dns_optimistic_cache;
-    state.routing.dns_geo_check = defaults.dns_geo_check;
-    state.routing.dns_hosts = defaults.dns_hosts.clone();
     state
         .applied_migrations
         .insert(DNS_DEFAULTS_MIGRATION_KEY.into(), true);
@@ -284,33 +264,7 @@ impl AppController {
         }
 
         self.load_state = LoadState::Loaded;
-        self.migrate_sort_order();
-        let region = normalize_regional_preset(&self.state.settings.regional_preset);
-        let current_preset = self.state.routing.preset_id.trim().to_lowercase();
-        let normalized_preset = normalize_routing_preset_for_region(&current_preset, &region);
-        let mut migrated = normalized_preset != current_preset;
-        if migrated {
-            self.state.routing = build_routing_preset(&self.state.routing, &normalized_preset);
-            self.log(&format!(
-                "[routing] normalized saved preset for {region}: {current_preset} -> {normalized_preset}"
-            ));
-        }
-        let repaired_routing = repair_builtin_preset_service_routes(&self.state.routing);
-        if repaired_routing.to_dict() != self.state.routing.to_dict() {
-            self.state.routing = repaired_routing;
-            migrated = true;
-            self.log(
-                "[routing] migrated the unmatched-traffic fallback for the saved blocked preset",
-            );
-        }
-        migrated = apply_masque_direct_update_once(&mut self.state) || migrated;
-        migrated = apply_dns_defaults_update_once(&mut self.state) || migrated;
-        if self.state.settings.tun_mode && !lumen_platform::startup::is_process_elevated() {
-            // Preserve the usable proxy-only application instead of letting a
-            // saved TUN preference make non-admin startup fail completely.
-            self.state.settings.tun_mode = false;
-            migrated = true;
-        }
+        let migrated = Self::prepare_profile(&mut self.state);
         if migrated {
             self.save();
         }
@@ -347,16 +301,36 @@ impl AppController {
         self.emit(AppEvent::SubscriptionsChanged);
     }
 
-    /// Python `_migrate_sort_order`.
-    pub(crate) fn migrate_sort_order(&mut self) {
-        if !self.state.nodes.is_empty()
-            && self.state.nodes.iter().all(|node| node.sort_order == 0)
-        {
-            for (index, node) in self.state.nodes.iter_mut().enumerate() {
+    /// Normalize before the first durable write, both on load and restore.
+    fn prepare_profile(state: &mut AppState) -> bool {
+        let mut migrated = !state.nodes.is_empty()
+            && state.nodes.iter().all(|node| node.sort_order == 0);
+        if migrated {
+            for (index, node) in state.nodes.iter_mut().enumerate() {
                 node.sort_order = index as i64 + 1;
             }
-            self.save();
         }
+        let region = normalize_regional_preset(&state.settings.regional_preset);
+        let current_preset = state.routing.preset_id.trim().to_lowercase();
+        let normalized_preset = normalize_routing_preset_for_region(&current_preset, &region);
+        if normalized_preset != current_preset {
+            migrated = true;
+            state.routing = build_routing_preset(&state.routing, &normalized_preset);
+        }
+        let repaired_routing = repair_builtin_preset_service_routes(&state.routing);
+        if repaired_routing.to_dict() != state.routing.to_dict() {
+            state.routing = repaired_routing;
+            migrated = true;
+        }
+        migrated = apply_masque_direct_update_once(state) || migrated;
+        migrated = apply_dns_defaults_update_once(state) || migrated;
+        if state.settings.tun_mode && !lumen_platform::startup::is_process_elevated() {
+            // Preserve the usable proxy-only application instead of letting a
+            // saved TUN preference make non-admin startup fail completely.
+            state.settings.tun_mode = false;
+            migrated = true;
+        }
+        migrated
     }
 
     /// Python `_configure_diagnostics_upload`.
@@ -529,12 +503,12 @@ impl AppController {
     }
 
     /// Python `export_backup`.
-    pub fn export_backup(&mut self, path: &Path, passphrase: &str) {
+    pub fn export_backup(&mut self, path: &Path) {
         if !self.profile_loaded() {
             self.emit_status("warning", "Сначала откройте зашифрованный профиль");
             return;
         }
-        match self.storage.export_snapshot(&self.state, path, passphrase) {
+        match self.storage.export_snapshot(&self.state, path) {
             Ok(_) => self.emit_status("success", "Резервная копия сохранена"),
             Err(error) => self.emit_status(
                 "error",
@@ -543,8 +517,11 @@ impl AppController {
         }
     }
 
-    /// Python `import_backup`.
-    pub fn import_backup(&mut self, path: &Path, passphrase: &str) -> bool {
+    pub fn preview_backup(&self, path: &Path, passphrase: &str) -> Result<AppState, StateLoadError> {
+        self.storage.import_backup(path, passphrase)
+    }
+
+    pub fn restore_backup(&mut self, mut state: AppState, restore_windows: bool) -> bool {
         if !self.profile_loaded() {
             self.emit_status("warning", "Сначала откройте зашифрованный профиль");
             return false;
@@ -553,13 +530,15 @@ impl AppController {
             self.emit_status("warning", "Перед импортом отключитесь и дождитесь завершения операции");
             return false;
         }
-        let state = match self.storage.import_backup(path, passphrase) {
-            Ok(state) => state,
-            Err(error) => {
-                self.emit_status("error", &format!("Не удалось импортировать резервную копию: {error}"));
-                return false;
-            }
-        };
+        if !restore_windows {
+            let current = &self.state.settings;
+            state.settings.launch_on_startup = current.launch_on_startup;
+            state.settings.launch_in_tray_on_startup = current.launch_in_tray_on_startup;
+            state.settings.always_run_as_admin = current.always_run_as_admin;
+        }
+        // Diagnostic consent belongs to this installation.
+        state.settings.diagnostics_upload_enabled = self.state.settings.diagnostics_upload_enabled;
+        Self::prepare_profile(&mut state);
         // Do not race an older queued save, and never publish an imported
         // profile that could not be committed using the current protection.
         self.flush_scheduled_save();
