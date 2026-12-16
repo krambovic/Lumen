@@ -6,7 +6,7 @@ use lumen_core::constants::APP_VERSION;
 
 /// Exercise the real window/renderer and a synthetic empty profile, without
 /// constructing AppBridge (which owns OS integration and background services).
-fn startup_probe() -> bool {
+fn startup_probe() -> anyhow::Result<()> {
     use lumen_ui::shell::theme::{self, Theme, ThemeInputs};
     use std::{cell::Cell, rc::Rc};
     struct Probe {
@@ -44,33 +44,38 @@ fn startup_probe() -> bool {
         }));
         Ok(Box::new(Probe { first_frame: None, ready: flag, profile }))
     }));
-    result.is_ok() && ready.get()
+    result.map_err(|err| anyhow::anyhow!("window/renderer initialization failed: {err:?}"))?;
+    anyhow::ensure!(ready.get(), "window closed before the second frame");
+    Ok(())
 }
 
-fn write_probe(path: &Path, startup: bool, probe: impl FnOnce() -> bool) -> bool {
+fn write_probe(path: &Path, startup: bool, probe: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
     use std::io::Write;
     if !path.is_absolute() || path.parent().and_then(Path::parent).is_none() {
-        return false;
+        anyhow::bail!("invalid marker path");
     }
     if !startup {
-        return std::fs::write(path, APP_VERSION).is_ok();
+        return Ok(std::fs::write(path, APP_VERSION)?);
     }
-    if path.exists() || !probe() {
-        return false;
-    }
-    std::fs::File::create_new(path)
-        .and_then(|mut file| file.write_all(APP_VERSION.as_bytes()))
-        .is_ok()
+    anyhow::ensure!(!path.try_exists()?, "marker already exists");
+    probe()?;
+    std::fs::File::create_new(path)?.write_all(APP_VERSION.as_bytes())?;
+    Ok(())
 }
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     for flag in ["--version-file", "--startup-probe-file"] {
         if let Some(index) = args.iter().position(|arg| arg == OsStr::new(flag)) {
-            let success = args.get(index + 1).map(Path::new).is_some_and(|path| {
-                write_probe(path, flag == "--startup-probe-file", startup_probe)
-            });
-            std::process::exit(if success { 0 } else { 2 });
+            let Some(path) = args.get(index + 1).map(Path::new) else {
+                eprintln!("{flag} requires a marker path");
+                std::process::exit(2);
+            };
+            if let Err(err) = write_probe(path, flag == "--startup-probe-file", startup_probe) {
+                eprintln!("{flag} ({}): {err:#}", path.display());
+                std::process::exit(2);
+            }
+            return;
         }
     }
     if args.iter().any(|arg| arg == OsStr::new("--version")) {
@@ -84,10 +89,11 @@ fn main() {
 fn readiness_marker_requires_an_actual_frame_and_never_overwrites_a_file() {
     let root = tempfile::tempdir().unwrap();
     let marker = root.path().join("probe.txt");
-    assert!(!write_probe(&marker, true, || false));
+    let err = write_probe(&marker, true, || anyhow::bail!("no renderer")).unwrap_err();
+    assert_eq!(err.to_string(), "no renderer");
     assert!(!marker.exists());
-    assert!(write_probe(&marker, true, || true));
+    write_probe(&marker, true, || Ok(())).unwrap();
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), APP_VERSION);
-    assert!(!write_probe(&marker, true, || panic!("existing marker")));
-    assert!(write_probe(&marker, false, || panic!("version must be headless")));
+    assert!(write_probe(&marker, true, || panic!("existing marker")).is_err());
+    write_probe(&marker, false, || panic!("version must be headless")).unwrap();
 }

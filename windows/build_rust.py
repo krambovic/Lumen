@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 import build_qml as packaging
@@ -106,12 +107,34 @@ def stage_release(executable: Path, app_dir: Path) -> None:
             shutil.copy2(notice, app_dir / notice.name)
 
 
+@contextmanager
+def _probe_renderer(app_dir: Path):
+    # Hosted runners may only expose OpenGL 1.1. WGL needs the standard DLL
+    # name beside the executable. Never include the test driver in a release.
+    source = os.environ.get("LUMEN_CI_OPENGL_DLL")
+    if not source:
+        yield
+        return
+    driver = app_dir / "opengl32.dll"
+    with open(source, "rb") as src:
+        dest = driver.open("xb")
+        try:
+            with dest:
+                shutil.copyfileobj(src, dest)
+            yield
+        finally:
+            driver.unlink()
+
+
 def verify_executable(app_dir: Path, work: Path, version: str) -> None:
     for flag in ("--startup-probe-file", "--version-file"):
         probe = work / f"{flag[2:]}.txt"
         probe.unlink(missing_ok=True)
-        subprocess.run([str(app_dir / "Lumen.exe"), flag, str(probe)],
-                       cwd=app_dir, check=True, timeout=45)
+        result = subprocess.run([str(app_dir / "Lumen.exe"), flag, str(probe)],
+                                cwd=app_dir, capture_output=True, timeout=45)
+        if result.returncode:
+            details = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"{flag} failed (exit {result.returncode}): {details or 'no diagnostic output'}")
         actual = probe.read_text(encoding="utf-8").strip()
         if actual != version:
             raise RuntimeError(f"Packaged executable reports {actual!r} for {flag}, expected {version!r}")
@@ -148,7 +171,8 @@ def main() -> int:
             app_dir = Path(tempfile.mkdtemp(prefix="Lumen-", dir=DIST_DIR))
         executable = build_executable(work, version)
         stage_release(executable, app_dir)
-        verify_executable(app_dir, work, version)
+        with _probe_renderer(app_dir):
+            verify_executable(app_dir, work, version)
         if not args.no_zip:
             packaging.pack_portable_zip(app_dir, dist_dir=DIST_DIR)
         if not args.no_installer:

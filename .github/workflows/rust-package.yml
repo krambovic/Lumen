@@ -198,11 +198,23 @@ jobs:
       - name: Prepare offline regional geodata
         run: python windows/scripts/bundle_regional_geodata.py
 
+      - name: Prepare software OpenGL for the Windows startup probe
+        shell: pwsh
+        run: |
+          # Extract Mesa from the pinned Windows Qt wheel outside the package.
+          $dest = Join-Path $env:RUNNER_TEMP 'lumen-mesa'
+          $requirements = Join-Path $env:RUNNER_TEMP 'lumen-mesa.txt'
+          'PyQt6-Qt6==6.12.0 --hash=sha256:a0f3e52fcd014b3d40f4aa856f8cb6843cf13720a2c2f31267f03702bc54d07b' |
+            Set-Content -LiteralPath $requirements -Encoding ascii
+          python -m pip install --only-binary=:all: --no-deps --require-hashes --target $dest -r $requirements
+          if ($LASTEXITCODE -ne 0) { throw "Could not install software OpenGL" }
+
       - name: Build Rust app, installer and portable archive
         working-directory: windows
         shell: pwsh
         env:
           PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+          LUMEN_CI_OPENGL_DLL: ${{ runner.temp }}\lumen-mesa\PyQt6\Qt6\bin\opengl32sw.dll
         run: python build.py --version $env:PACKAGE_VERSION
 
       - name: Upload Windows packages

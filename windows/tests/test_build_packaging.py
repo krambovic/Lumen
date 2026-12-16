@@ -10,6 +10,28 @@ import build_qml
 import build_rust
 
 
+def test_probe_driver_is_temporary_and_errors_are_reported(tmp_path, monkeypatch):
+    source = tmp_path / "opengl32sw.dll"
+    source.write_bytes(b"mesa")
+    driver = tmp_path / "opengl32.dll"
+    monkeypatch.setenv("LUMEN_CI_OPENGL_DLL", str(source))
+
+    def failed_probe(args, **kwargs):
+        assert driver.read_bytes() == b"mesa"
+        return build_rust.subprocess.CompletedProcess(args, 2, b"", b"renderer failed")
+
+    monkeypatch.setattr(build_rust.subprocess, "run", failed_probe)
+    with pytest.raises(RuntimeError, match="startup-probe-file.*exit 2.*renderer failed"):
+        with build_rust._probe_renderer(tmp_path):
+            build_rust.verify_executable(tmp_path, tmp_path, "3.0.0")
+    assert not driver.exists()
+    driver.write_bytes(b"existing")
+    with pytest.raises(FileExistsError):
+        with build_rust._probe_renderer(tmp_path):
+            pytest.fail("unexpected overwrite")
+    assert driver.read_bytes() == b"existing"
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows packaging command")
 def test_rust_build_requires_naiveproxy_runtime(tmp_path: Path, monkeypatch, capsys) -> None:
     core = tmp_path / "core"
