@@ -31,3 +31,6 @@ parking_lot = { workspace = true }
 windows = { workspace = true }
 winreg = { workspace = true }
 tempfile = "3"
+
+[build-dependencies]
+sha2.workspace = true

@@ -23,16 +23,23 @@ catch {
     for ($i = $work.Count - 1; $i -ge 0 -and $canRestore; $i--) {
         $item = $work[$i]
         try {
+            if (-not $item.Old) {
+                if ($item.Attempted) {
+                    Assert-LumenHash $item.Live $item.New
+                    [IO.File]::Move($item.Live, $item.Rejected)
+                }
+                continue
+            }
             if ($item.Attempted -and [IO.File]::Exists($item.Backup)) {
-                Assert-LumenHash $item.Backup $runningHash
+                Assert-LumenHash $item.Backup $item.Old
                 if ([IO.File]::Exists($item.Live)) {
-                    Assert-LumenHash $item.Live $newHash
+                    Assert-LumenHash $item.Live $item.New
                     [IO.File]::Replace($item.Backup, $item.Live, $item.Rejected, $false)
                 } else {
                     [IO.File]::Move($item.Backup, $item.Live)
                 }
             }
-            Assert-LumenHash $item.Live $runningHash
+            Assert-LumenHash $item.Live $item.Old
         } catch { $restored = $false }
     }
     # Keep recovery files and diagnostics if there is any doubt. Do not start
@@ -63,8 +70,9 @@ finally {
 # created; Directory.Delete(path, false) leaves any unexpected content intact.
 if ($completed) {
     foreach ($item in $work) {
+        if ($item.Keep -or -not $item.Old) { continue }
         try {
-            Assert-LumenHash $item.Backup $runningHash
+            Assert-LumenHash $item.Backup $item.Old
             [IO.File]::Delete($item.Backup)
         } catch {}
     }

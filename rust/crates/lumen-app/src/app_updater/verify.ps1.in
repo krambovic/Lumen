@@ -14,10 +14,21 @@ function Assert-LumenPath([string]$path, [bool]$directory) {
     }
 }
 
+# Windows PowerShell may inherit a module path without Get-FileHash.
+function Get-LumenHash([string]$path) {
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+        } finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Assert-LumenHash([string]$path, [string]$digest) {
     Assert-LumenPath $path $false
     if ($digest -notmatch '^[a-fA-F0-9]{64}$' -or
-        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $digest) {
+        (Get-LumenHash $path) -ine $digest) {
         throw 'Unexpected application file hash'
     }
 }
@@ -57,7 +68,7 @@ try {
     # Keep the verified package open read-only through installation.
     $package = [IO.File]::Open($setupPath, 'Open', 'Read', 'Read')
     if ($expectedHash -notmatch '^[a-fA-F0-9]{64}$' -or
-        (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash -ine $expectedHash) {
+        (Get-LumenHash $setupPath) -ine $expectedHash) {
         throw 'Update payload failed SHA-256 verification'
     }
     if ([string]::IsNullOrWhiteSpace($expectedVersion.TrimStart('v'))) { throw 'Missing update version' }

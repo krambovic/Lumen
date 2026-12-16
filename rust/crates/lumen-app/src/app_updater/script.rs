@@ -46,6 +46,18 @@ pub fn build_update_script(ctx: &UpdateScriptContext) -> String {
             "$false"
         };
         lines.push(format!("$replaceBridge = {bridge}"));
+        lines.push("$components = @(".into());
+        for file in &plan.components {
+            let index = file.slot;
+            let name = literal(&file.name);
+            let previous = literal(file.previous.as_deref().unwrap_or(""));
+            let incoming = literal(&file.incoming);
+            let keep = if file.preserve { "$true" } else { "$false" };
+            lines.push(format!(
+                "    [pscustomobject]@{{ Name={name}; Source='component-{index}'; Old={previous}; New={incoming}; Keep={keep} }}"
+            ));
+        }
+        lines.push(")".into());
         include_str!("portable.ps1.in")
     } else {
         include_str!("installed.ps1.in")

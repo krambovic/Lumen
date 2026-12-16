@@ -1,5 +1,3 @@
-    # Only a verified executable (and optionally its identical old alias)
-    # ever leaves staging. The app directory itself is not a replacement set.
     $candidate = Join-Path $tempDir 'candidate.exe'
     Assert-LumenHash $candidate $newHash
     $stage = Join-Path $appDir ('.lumen-update-' + [guid]::NewGuid().ToString('N'))
@@ -10,6 +8,9 @@
     foreach ($name in $names) {
         $item = [pscustomobject]@{
             Attempted = $false
+            Old = $runningHash
+            New = $newHash
+            Keep = $false
             Live = Join-Path $appDir $name
             Next = Join-Path $stage $name
             Backup = Join-Path $stage ('previous-' + $name)
@@ -20,14 +21,52 @@
         Assert-LumenHash $item.Next $newHash
         $work += $item
     }
+    foreach ($component in $components) {
+        $source = Join-Path $tempDir $component.Source
+        Assert-LumenHash $source $component.New
+        $dir = $appDir
+        $parts = $component.Name.Split('/')
+        for ($i = 0; $i -lt $parts.Length - 1; $i++) {
+            $dir = [IO.Path]::Combine($dir, $parts[$i])
+            if (-not [IO.Directory]::Exists($dir)) {
+                [IO.Directory]::CreateDirectory($dir) | Out-Null
+            }
+            Assert-LumenPath $dir $true
+        }
+        $live = [IO.Path]::Combine($dir, $parts[-1])
+        $backup = Join-Path $stage ('previous-' + $component.Source)
+        if ($component.Keep) {
+            $backup = $live + '.pre-lumen-' + [guid]::NewGuid().ToString('N') + '.bak'
+        }
+        $item = [pscustomobject]@{
+            Attempted = $false
+            Old = $component.Old
+            New = $component.New
+            Keep = $component.Keep
+            Live = $live
+            Next = Join-Path $stage $component.Source
+            Backup = $backup
+            Rejected = Join-Path $stage ('rejected-' + $component.Source)
+        }
+        [IO.File]::Copy($source, $item.Next, $false)
+        Assert-LumenHash $item.Next $item.New
+        $work += $item
+        $cleanup += $source
+    }
     Test-LumenReadiness ($work[0].Next) $stage
     foreach ($item in $work) {
-        Assert-LumenHash $item.Next $newHash
-        Assert-LumenHash $item.Live $runningHash
-        if (Test-Path -LiteralPath $item.Backup) { throw 'Backup path already exists' }
-        $item.Attempted = $true
-        [IO.File]::Replace($item.Next, $item.Live, $item.Backup, $false)
-        Assert-LumenHash $item.Backup $runningHash
-        Assert-LumenHash $item.Live $newHash
+        Assert-LumenHash $item.Next $item.New
+        Assert-LumenPath ([IO.Path]::GetDirectoryName($item.Live)) $true
+        if ($item.Old) {
+            Assert-LumenHash $item.Live $item.Old
+            if (Test-Path -LiteralPath $item.Backup) { throw 'Backup path already exists' }
+            $item.Attempted = $true
+            [IO.File]::Replace($item.Next, $item.Live, $item.Backup, $false)
+            Assert-LumenHash $item.Backup $item.Old
+        } else {
+            [IO.File]::Move($item.Next, $item.Live)
+            $item.Attempted = $true
+        }
+        Assert-LumenHash $item.Live $item.New
     }
     $cleanup += $candidate

@@ -284,6 +284,7 @@ fn script_context(portable: bool) -> UpdateScriptContext {
         portable: portable.then(|| PortablePlan {
             exe_hash: "c".repeat(64),
             replace_bridge: true,
+            components: Vec::new(),
         }),
     }
 }
@@ -329,7 +330,7 @@ fn update_scripts_never_manage_services_or_remove_user_files() {
         ] {
             assert!(!script.contains(forbidden), "{forbidden}");
         }
-        let hash = script.find("Get-FileHash -LiteralPath $setupPath -Algorithm SHA256").unwrap();
+        let hash = script.find("Get-LumenHash $setupPath").unwrap();
         assert!(hash < script.find("$parent = Get-Process").unwrap());
         assert!(hash < script.find("Assert-LumenHash $exePath $runningHash").unwrap());
         assert!(script.contains("::ReparsePoint"));
@@ -373,7 +374,7 @@ fn portable_update_script_verifies_staging_and_keeps_backups_until_start() {
     assert!(ready < replace && replace < started);
     assert!(position("$item.Attempted = $true") < replace);
     assert!(position("Assert-LumenHash $item.Live $runningHash") < replace);
-    assert!(position("Assert-LumenHash $item.Backup $runningHash") < started);
+    assert!(position("Assert-LumenHash $item.Backup $item.Old") < started);
     let confirmed = position("$ready.WaitOne(100)");
     assert!(started < confirmed && confirmed < position("$completed = $true"));
     assert!(position("for ($i = $work.Count - 1;") < rollback);
@@ -404,7 +405,7 @@ async fn staged_script_reverifies_the_installer_hash() -> anyhow::Result<()> {
     let raw = std::fs::read(&script)?;
     assert!(raw.starts_with(&[0xef, 0xbb, 0xbf]));
     let text = String::from_utf8(raw[3..].to_vec())?;
-    assert!(text.contains("Get-FileHash -LiteralPath $setupPath -Algorithm SHA256"));
+    assert!(text.contains("Get-LumenHash $setupPath"));
     assert!(text.contains(&digest));
     assert!(text.contains("--version-file"));
     assert!(text.contains("--startup-probe-file"));
@@ -671,5 +672,75 @@ fn non_elevated_launch_spawns_a_hidden_powershell_child() -> anyhow::Result<()> 
     let script = directory.path().join("noop.ps1");
     std::fs::write(&script, "exit 0\r\n")?;
     assert!(launch_update_script(&script, false)?);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn portable_transaction_restores_components_on_failed_launch() -> anyhow::Result<()> {
+    use std::fs;
+    for fail in [true, false] {
+        let root = tempfile::tempdir()?;
+        let mut ctx = script_context(true);
+        ctx.pid = 2_000_000_000;
+        ctx.current_app_dir = root.path().join("Lumen's test");
+        ctx.temp_dir = root.path().join("stage");
+        ctx.setup_path = ctx.temp_dir.join("package.zip");
+        let app = &ctx.current_app_dir;
+        fs::create_dir_all(app.join("core"))?;
+        fs::create_dir(&ctx.temp_dir)?;
+        fs::write(&ctx.setup_path, "package")?;
+        ctx.expected_hash = sha256_file(&ctx.setup_path)?;
+        fs::write(app.join("Lumen.exe"), "old")?;
+        ctx.running_hash = sha256_file(&app.join("Lumen.exe"))?;
+        fs::write(ctx.temp_dir.join("candidate.exe"), "new")?;
+        let plan = ctx.portable.as_mut().unwrap();
+        plan.replace_bridge = false;
+        plan.exe_hash = sha256_file(&ctx.temp_dir.join("candidate.exe"))?;
+        fs::write(app.join("core/xray.exe"), "local")?;
+        for (i, name) in ["core/xray.exe", "assets/new/file.txt"].into_iter().enumerate() {
+            let path = ctx.temp_dir.join(format!("component-{i}"));
+            fs::write(&path, "incoming")?;
+            plan.components.push(portable::Component {
+                slot: i,
+                name: name.into(),
+                previous: if i == 0 { Some(sha256_file(&app.join(name))?) } else { None },
+                incoming: sha256_file(&path)?,
+                preserve: i == 0,
+            });
+        }
+        // Exercise the real Windows file transaction with inert fixtures.
+        // Substitute only the renderer and process launch.
+        let launch = if fail { "throw 'simulated failure'" } else {
+            "$null = $ready.Set(); $started = [pscustomobject]@{HasExited=$false}"
+        };
+        let script = build_update_script(&ctx).lines().map(|line| {
+            let line = line.trim();
+            if line.starts_with("Test-LumenReadiness ") || line.starts_with("Start-Process ") {
+                ""
+            } else if line.starts_with("$started = Start-Process") {
+                launch
+            } else {
+                line
+            }
+        }).collect::<Vec<_>>().join("\r\n");
+        let path = ctx.temp_dir.join("_update.ps1");
+        write_utf8_bom_text(&path, &script)?;
+        let result = std::process::Command::new(powershell_path())
+            .args(update_script_arguments(&path)).output()?;
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), !fail, "{error}");
+        if fail {
+            assert!(error.contains("simulated failure"), "{error}");
+        }
+        assert_eq!(fs::read_to_string(app.join("Lumen.exe"))?, if fail { "old" } else { "new" });
+        assert_eq!(fs::read_to_string(app.join("core/xray.exe"))?, if fail { "local" } else { "incoming" });
+        assert_eq!(app.join("assets/new/file.txt").exists(), !fail);
+        if !fail {
+            let original = fs::read_dir(app.join("core"))?.flatten()
+                .find(|f| f.path().extension().is_some_and(|ext| ext == "bak")).unwrap();
+            assert_eq!(fs::read_to_string(original.path())?, "local");
+        }
+    }
     Ok(())
 }
