@@ -684,7 +684,8 @@ fn portable_transaction_restores_components_on_failed_launch() -> anyhow::Result
         let mut ctx = script_context(true);
         ctx.pid = 2_000_000_000;
         ctx.current_app_dir = root.path().join("Lumen's test");
-        ctx.temp_dir = root.path().join("stage");
+        // Exercise equivalent path spellings even on volumes without 8.3 names.
+        ctx.temp_dir = root.path().join(".").join("stage");
         ctx.setup_path = ctx.temp_dir.join("package.zip");
         let app = &ctx.current_app_dir;
         fs::create_dir_all(app.join("core"))?;
@@ -724,7 +725,7 @@ fn portable_transaction_restores_components_on_failed_launch() -> anyhow::Result
                 line
             }
         }).collect::<Vec<_>>().join("\r\n");
-        let path = ctx.temp_dir.join("_update.ps1");
+        let path = root.path().join("stage").join("_update.ps1");
         write_utf8_bom_text(&path, &script)?;
         let result = std::process::Command::new(powershell_path())
             .args(update_script_arguments(&path)).output()?;

@@ -61,8 +61,12 @@ try {
     Assert-LumenPath $tempDir $true
     Assert-LumenPath $appDir $true
     Assert-LumenPath $setupPath $false
-    if (-not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetDirectoryName($setupPath), $tempDir) -or
-        -not [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetDirectoryName($PSCommandPath), $tempDir)) {
+    # TEMP may use an 8.3 alias while PowerShell expands the script path.
+    $workDir = [IO.Path]::GetFullPath($tempDir)
+    $packageDir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($setupPath))
+    $scriptDir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($PSCommandPath))
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals($packageDir, $workDir) -or
+        -not [StringComparer]::OrdinalIgnoreCase.Equals($scriptDir, $workDir)) {
         throw 'Unexpected update working directory'
     }
     # Keep the verified package open read-only through installation.
