@@ -104,6 +104,7 @@ pub enum AppEvent {
     LogLine(String),
     Status { level: &'static str, message: String },
     AdminRelaunchRequested,
+    TunAdminRequired,
     BulkTaskProgress { task: String, current: usize, total: usize, completed: bool },
     PingUpdated { node_id: String, ms: Option<i64> },
     SpeedUpdated { node_id: String, mbps: Option<f64>, alive: bool },
@@ -139,6 +140,7 @@ impl AppEvent {
             Self::ConnectivityTestDone { .. } | Self::WarpGenerated(_) |
             Self::ResourceUpdateResult(_) | Self::XrayUpdateResult(_) |
             Self::AdminSettingApplied { .. } | Self::PassphraseRequired |
+            Self::TunAdminRequired |
             Self::Status { level: "error", .. } | Self::SaveFailed(_) |
             Self::SpeedTestCancelled { .. } |
             Self::BulkTaskProgress { completed: true, .. }
@@ -1536,10 +1538,7 @@ impl AppController {
             && self.state.settings.tun_mode
             && !lumen_platform::startup::is_process_elevated()
         {
-            self.emit_status(
-                "warning",
-                "VPN (TUN) недоступен без прав администратора. Переключитесь на режим прокси.",
-            );
+            self.emit(AppEvent::TunAdminRequired);
             return;
         }
         if current_target {

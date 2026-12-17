@@ -477,3 +477,68 @@ fn update_downloads_do_not_force_the_local_proxy_in_tun_mode() {
     controller.state.settings.tun_mode = true;
     assert_eq!(controller.get_effective_http_proxy_url(), None);
 }
+
+#[test]
+fn loading_a_profile_does_not_report_idle_tests() {
+    let _guard = crate::test_support::CONSENT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (mut controller, _root) = test_controller();
+    controller.state.settings.diagnostics_upload_enabled = false;
+    controller.state.settings.subscription_auto_update_minutes = 0;
+    controller.storage.save(&controller.state).unwrap();
+    let mut events = controller.subscribe();
+    assert!(controller.load());
+    let statuses: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::Status { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !statuses.iter().any(|message| message.contains("Тесты сейчас не выполняются")),
+        "{statuses:?}"
+    );
+}
+
+#[test]
+fn loading_a_profile_preserves_saved_tun_mode_without_elevation() {
+    let _guard = crate::test_support::CONSENT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (mut controller, _root) = test_controller();
+    controller.state.settings.tun_mode = true;
+    controller.state.settings.enable_system_proxy = false;
+    controller.state.settings.diagnostics_upload_enabled = false;
+    controller.state.settings.subscription_auto_update_minutes = 0;
+    controller.storage.save(&controller.state).unwrap();
+    assert!(controller.load());
+    assert!(controller.state.settings.tun_mode);
+    assert!(controller.save_queue.flush(Duration::from_secs(5)));
+    assert!(controller.storage.load().unwrap().settings.tun_mode);
+}
+
+#[test]
+fn auto_connect_in_tun_mode_requests_admin_instead_of_proxy_fallback() {
+    if lumen_platform::startup::is_process_elevated() {
+        return;
+    }
+    let (mut controller, _root) = test_controller();
+    controller.load_state = LoadState::Loaded;
+    controller.state.settings.tun_mode = true;
+    controller.state.settings.auto_connect_last = true;
+    controller.state.nodes.push(Node {
+        id: "node".into(),
+        server: "example.invalid".into(),
+        ..Node::default()
+    });
+    controller.state.selected_node_id = Some("node".into());
+    let mut events = controller.subscribe();
+    controller.auto_connect_if_needed();
+    assert!(!controller.runtime.desired_connected);
+    assert!(!controller.transitions.pending);
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::TunAdminRequired))
+    );
+}

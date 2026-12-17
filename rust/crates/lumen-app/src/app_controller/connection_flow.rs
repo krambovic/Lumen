@@ -17,7 +17,7 @@ use lumen_engines::singbox::runtime_planner::{PlanRuntimeOptions, SingboxRuntime
 use lumen_engines::xray::operations::{self as xray_ops, SessionCapture};
 use lumen_platform::startup::is_process_elevated;
 
-use crate::app_controller::{AppController, DelayedAction, ZapretResolve};
+use crate::app_controller::{AppController, AppEvent, DelayedAction, ZapretResolve};
 use crate::connection_service::{
     DisconnectOptions, connect_selected as connect_selected_op,
     disconnect_current as disconnect_current_op, reconnect as reconnect_op,
@@ -819,6 +819,11 @@ impl AppController {
             return;
         }
         if self.selected_node().is_some() || self.can_connect_without_selected_node() {
+            if self.state.settings.tun_mode && !is_process_elevated() {
+                self.log("[tun] auto connect requires administrator");
+                self.emit(AppEvent::TunAdminRequired);
+                return;
+            }
             self.runtime.desired_connected = true;
             self.request_transition("auto connect");
         }

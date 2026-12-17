@@ -277,7 +277,6 @@ impl AppController {
     fn activate_profile(&mut self) {
         self.profile_generation = self.profile_generation.wrapping_add(1);
         self.startup_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.cancel_tests();
         self.workers.stop_workers();
         self.subscriptions.clear_batches(|_| {});
         self.timers.country_detect = Default::default();
@@ -324,12 +323,10 @@ impl AppController {
         }
         migrated = apply_masque_direct_update_once(state) || migrated;
         migrated = apply_dns_defaults_update_once(state) || migrated;
-        if state.settings.tun_mode && !lumen_platform::startup::is_process_elevated() {
-            // Preserve the usable proxy-only application instead of letting a
-            // saved TUN preference make non-admin startup fail completely.
-            state.settings.tun_mode = false;
-            migrated = true;
-        }
+        // Keep the saved TUN preference even when the process is not elevated.
+        // Connecting without administrator rights is rejected with an action
+        // toast offering an elevated relaunch instead of silently falling back
+        // to proxy mode and overwriting the user's choice.
         migrated
     }
 

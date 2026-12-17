@@ -1126,6 +1126,7 @@ impl AppBridge {
                 | AppEvent::LogLine(_)
                 | AppEvent::SpeedUpdated { .. }
                 | AppEvent::SpeedNodeProgress { .. }
+                | AppEvent::TunAdminRequired
         )
     }
 
@@ -1272,6 +1273,7 @@ impl AppBridge {
                 );
                 self.notify("error", &message);
             }
+            AppEvent::TunAdminRequired => self.notify_tun_admin_required(),
             AppEvent::AdminRelaunchRequested => self.on_admin_relaunch(),
             AppEvent::AutoSwitchTriggered(node_name) => {
                 self.outbox
@@ -1902,22 +1904,21 @@ impl AppBridge {
             self.submit(Box::new(|controller: &mut AppController| controller.toggle_connection()));
             return;
         }
-        let tun_mode = self.controller.lock().state.settings.tun_mode;
-        if !self.connected && tun_mode && !is_process_elevated() {
-            self.notify_action(
-                "warning",
-                &tr("VPN (TUN) требует права администратора", &[]),
-                "restart-admin",
-                &tr("Перезапустить от администратора", &[]),
-            );
-            return;
-        }
         let target = self.controller.lock().runtime.desired_connected;
         self.controller.lock().toggle_connection();
         if target != self.transition_target_connected {
             self.transition_target_connected = target;
             self.changes.transition_busy = true;
         }
+    }
+
+    fn notify_tun_admin_required(&mut self) {
+        self.notify_action(
+            "warning",
+            &tr("VPN (TUN) требует права администратора", &[]),
+            "restart-admin",
+            &tr("Перезапустить от администратора", &[]),
+        );
     }
 
     /// Python `selectNode`.
@@ -2042,12 +2043,7 @@ impl AppBridge {
     /// Python `setTun`.
     pub fn set_tun(&mut self, enabled: bool) -> bool {
         if enabled && !is_process_elevated() {
-            self.notify_action(
-                "warning",
-                &tr("VPN (TUN) требует права администратора", &[]),
-                "restart-admin",
-                &tr("Перезапустить от администратора", &[]),
-            );
+            self.notify_tun_admin_required();
             self.changes.settings = true;
             return false;
         }
@@ -7502,6 +7498,21 @@ mod audit_bridge_tests {
         let completions = bridge.take_events().into_iter()
             .filter(|event| matches!(event, UiEvent::AppUpdateState(v) if v["phase"] == "uptodate")).count();
         assert_eq!(completions, 1);
+    }
+
+    #[test]
+    fn tun_admin_required_event_offers_admin_restart_toast() {
+        let (mut bridge, _root) = isolated_bridge();
+        bridge.flush_pending_toasts();
+        bridge.on_controller_event(AppEvent::TunAdminRequired);
+        let events = bridge.take_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                UiEvent::ActionToast { action_id, .. } if action_id == "restart-admin"
+            )),
+            "{events:?}"
+        );
     }
 
     #[test]
