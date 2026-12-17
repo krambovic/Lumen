@@ -274,7 +274,8 @@ async fn run(
             break;
         }
         let process_stats = if control.process_stats_enabled.load(Ordering::Relaxed)
-            && sampled_at - last_process >= process_interval
+            && (options.mode == MetricsMode::Singbox
+                || sampled_at - last_process >= process_interval)
         {
             let stats = match options.mode {
                 MetricsMode::Singbox => connections

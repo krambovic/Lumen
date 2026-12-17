@@ -167,6 +167,7 @@ impl ProcEntry {
 #[derive(Default)]
 struct CollectorState {
     generation: u64,
+    initialized: bool,
     seen_connections: HashMap<String, HashSet<String>>,
     conn_owner: HashMap<String, String>,
     conn_bytes: HashMap<String, (u64, u64)>,
@@ -205,6 +206,7 @@ pub fn connection_tracking_epoch() -> u64 {
 /// Invalidate even a fetch already in flight in a retiring worker.
 pub fn reset_connection_tracking() {
     let mut state = state().lock();
+    state.initialized = false;
     state.seen_connections.clear();
     state.conn_owner.clear();
     state.conn_bytes.clear();
@@ -369,13 +371,23 @@ fn validated_connection_bytes(
     raw_up: u64,
     raw_down: u64,
     max_delta: u64,
+    baseline_new: bool,
 ) -> (u64, u64) {
     if cid.is_empty() {
         return (0, 0); // no stable identity -> cannot invent cumulative deltas
     }
     let previous = state.conn_bytes.get(cid).copied().unwrap_or((0, 0));
     let (up, down) = match state.conn_raw_bytes.get(cid).copied() {
-        None => (0, 0), // first sample establishes a baseline, not session traffic
+        None if baseline_new || raw_up > max_delta || raw_down > max_delta => {
+            // The first snapshot establishes baselines for connections that
+            // already existed when tracking started (and an owner change must
+            // not count the same bytes twice). A connection first seen after
+            // that snapshot was created during this session, so its counters
+            // start from zero and must not lose the traffic sent before its
+            // first process sample.
+            (0, 0)
+        }
+        None => (raw_up, raw_down),
         Some((raw_previous_up, raw_previous_down)) => {
             let delta_up = raw_up.saturating_sub(raw_previous_up);
             let delta_down = raw_down.saturating_sub(raw_previous_down);
@@ -481,6 +493,8 @@ pub fn collect_process_stats(
         return Vec::new();
     }
     let now = monotonic_seconds();
+    let initial_snapshot = !state.initialized;
+    state.initialized = true;
     let dt = match state.prev_time {
         Some(previous) if previous > 0.0 => (now - previous).max(0.5),
         _ => 2.0,
@@ -511,8 +525,9 @@ pub fn collect_process_stats(
         if !cid.is_empty() && active_ids.contains(&cid) {
             continue; // malformed duplicate must not inflate active totals
         }
+        let mut owner_conflict = false;
         if !cid.is_empty() {
-            let owner_conflict = match state.conn_owner.get(&cid) {
+            owner_conflict = match state.conn_owner.get(&cid) {
                 Some(owner) => *owner != exe,
                 None => false,
             };
@@ -527,6 +542,7 @@ pub fn collect_process_stats(
             safe_int(conn.get("upload")),
             safe_int(conn.get("download")),
             max_delta,
+            initial_snapshot || owner_conflict,
         );
         // A non-list chain or a chain holding non-strings is Unknown, matching
         // `RouteClassifier.classify`.
@@ -756,6 +772,75 @@ mod tests {
         assert_eq!(snapshot.connections, 1);
         assert_eq!(snapshot.route, "proxy");
         assert!(snapshot.up_speed > 0.0);
+    }
+
+    #[test]
+    fn new_connection_after_initial_baseline_keeps_its_first_bytes() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let epoch = epoch();
+        let initial = json!({"connections": [
+            {"id": "old", "upload": 100, "download": 200, "chains": ["proxy"],
+             "metadata": {"processPath": "C:\\Apps\\chrome.exe"}},
+        ]});
+        let first = collect_process_stats(
+            SINGBOX_CLASH_API_PORT,
+            "secret",
+            Some(&initial),
+            None,
+            Some(epoch),
+            Some(&MockServices::new(json!({}))),
+        );
+        assert_eq!((first[0].upload, first[0].download), (0, 0));
+        assert_eq!(first[0].proxy_bytes, 0);
+
+        // The connection opened after tracking started, so its initial bytes
+        // belong to this session instead of being discarded as a baseline.
+        let grown = json!({"connections": [
+            {"id": "old", "upload": 100, "download": 200, "chains": ["proxy"],
+             "metadata": {"processPath": "C:\\Apps\\chrome.exe"}},
+            {"id": "new", "upload": 30_000, "download": 70_000, "chains": ["proxy"],
+             "metadata": {"processPath": "C:\\Apps\\chrome.exe"}},
+        ]});
+        let second = collect_process_stats(
+            SINGBOX_CLASH_API_PORT,
+            "secret",
+            Some(&grown),
+            None,
+            Some(epoch),
+            Some(&MockServices::new(json!({}))),
+        );
+        let chrome = second.iter().find(|row| row.exe == "chrome.exe").unwrap();
+        assert_eq!((chrome.upload, chrome.download), (30_000, 70_000));
+        assert_eq!(chrome.proxy_bytes, 100_000);
+        assert_eq!(chrome.unknown_bytes, 0);
+    }
+
+    #[test]
+    fn implausible_new_connection_jump_stays_a_baseline() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let epoch = epoch();
+        let empty = json!({"connections": []});
+        collect_process_stats(
+            SINGBOX_CLASH_API_PORT,
+            "secret",
+            Some(&empty),
+            None,
+            Some(epoch),
+            Some(&MockServices::new(json!({}))),
+        );
+        let huge = json!({"connections": [
+            {"id": "huge", "upload": 200_000_000, "download": 200_000_000, "chains": ["proxy"],
+             "metadata": {"processPath": "C:\\Apps\\chrome.exe"}},
+        ]});
+        let result = collect_process_stats(
+            SINGBOX_CLASH_API_PORT,
+            "secret",
+            Some(&huge),
+            None,
+            Some(epoch),
+            Some(&MockServices::new(json!({}))),
+        );
+        assert_eq!((result[0].upload, result[0].download), (0, 0));
     }
 
     #[test]
