@@ -140,7 +140,7 @@ impl MenuModel {
 pub struct TrayController {
     tray: TrayIcon,
     model: Arc<Mutex<MenuModel>>,
-    /// `self._notified` - one balloon per hide cycle.
+    /// `self._notified` - one balloon per app run.
     notified: bool,
     // Taskbar-wait state (`_taskbar_wait_ticks` + timer).
     waiting_for_taskbar: bool,
@@ -323,7 +323,8 @@ impl TrayController {
         model.custom = custom.to_vec();
     }
 
-    /// `notify_hidden()`: the "app hidden to tray" balloon, once per cycle.
+    /// `notify_hidden()`: the "app hidden to tray" balloon, once per app run
+    /// (Python `_notified` is never reset while the process lives).
     /// The WinRT script can die on execution policy or missing assemblies
     /// without telling us, so the in-process balloon goes first and the toast
     /// stays as the fallback. A click on the balloon shows the window
@@ -340,11 +341,6 @@ impl TrayController {
         if !balloon::show(&self.tray, APP_NAME, &message) {
             toast::show_toast(APP_NAME, &message, toast::AUMID);
         }
-    }
-
-    /// Reset the one-shot balloon flag (the window became visible again).
-    pub fn reset_notified(&mut self) {
-        self.notified = false;
     }
 
     /// Commands collected by the event handler since the last poll.
@@ -374,7 +370,7 @@ mod balloon {
     use tray_icon::TrayIcon;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{
-        DefSubclassProc, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+        DefSubclassProc, NIF_INFO, NIIF_NONE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
         SetWindowSubclass, Shell_NotifyIconGetRect, Shell_NotifyIconW,
     };
 
@@ -421,7 +417,8 @@ mod balloon {
             hWnd: window,
             uID: id,
             uFlags: NIF_INFO,
-            dwInfoFlags: NIIF_INFO,
+            // No blue info glyph: NIIF_NONE matches the icon-less balloon.
+            dwInfoFlags: NIIF_NONE,
             ..Default::default()
         };
         // QSystemTrayIcon timeout of the Python call (2000 ms).

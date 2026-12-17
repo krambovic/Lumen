@@ -140,6 +140,23 @@ impl EframeRevealSink {
     pub fn drain(&mut self) -> Vec<RevealCommand> {
         std::mem::take(&mut self.commands)
     }
+
+    /// Collapse one frame's commands to the final visibility and focus flag.
+    /// A reveal emits Hide (opacity 0) followed immediately by Show (frame
+    /// already swapped); forwarding both would flash an already visible
+    /// window for a frame.
+    pub fn drain_visibility(&mut self) -> (Option<bool>, bool) {
+        let mut visible = None;
+        let mut focus = false;
+        for command in self.drain() {
+            match command {
+                RevealCommand::Hide => visible = Some(false),
+                RevealCommand::Show => visible = Some(true),
+                RevealCommand::Focus => focus = true,
+            }
+        }
+        (visible, focus)
+    }
 }
 
 impl RevealSink for EframeRevealSink {
@@ -281,6 +298,26 @@ mod tests {
         reveal.frame_swapped(&mut sink);
         assert!(!sink.hide_until_revealed);
         assert_eq!(sink.drain(), vec![RevealCommand::Show]);
+    }
+
+    #[test]
+    fn drained_reveal_collapses_hide_and_show_to_final_visibility() {
+        let mut sink = EframeRevealSink::default();
+        sink.set_opacity(0.0);
+        sink.set_visible(true);
+        sink.set_opacity(1.0);
+        assert_eq!(sink.drain_visibility(), (Some(true), false));
+        assert!(sink.drain().is_empty());
+
+        let mut sink = EframeRevealSink::default();
+        sink.set_visible(true);
+        sink.set_visible(false);
+        assert_eq!(sink.drain_visibility(), (Some(false), false));
+
+        let mut sink = EframeRevealSink::default();
+        sink.set_visible(true);
+        sink.show_raise_activate();
+        assert_eq!(sink.drain_visibility(), (Some(true), true));
     }
 
     #[test]

@@ -53,7 +53,7 @@ use lumen_platform::startup::{is_process_elevated, relaunch_as_admin};
 use crate::view_models::{AppBridge, app_bridge::UiEvent};
 
 use navigation::{NavigationState, Page};
-use reveal::{EframeRevealSink, REVEAL_FALLBACK_DELAY, RevealCommand, WindowReveal};
+use reveal::{EframeRevealSink, REVEAL_FALLBACK_DELAY, WindowReveal};
 use theme::ThemeInputs;
 use toast::ToastHost;
 use tray::{RoutingPresetItem, TrayCommand, TrayController};
@@ -530,12 +530,12 @@ impl ShellApp {
 
     /// Apply reveal sink commands as viewport commands.
     fn apply_reveal_commands(&mut self, ctx: &egui::Context) {
-        for command in self.reveal_sink.drain() {
-            match command {
-                RevealCommand::Hide => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
-                RevealCommand::Show => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true)),
-                RevealCommand::Focus => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
-            }
+        let (visible, focus) = self.reveal_sink.drain_visibility();
+        if let Some(visible) = visible {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+        }
+        if focus {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
 
@@ -1668,12 +1668,6 @@ impl eframe::App for ShellApp {
 
         // 7. Tray + window visibility-dependent tray labels.
         self.pump_tray(ctx);
-        // Reset the one-shot balloon flag when the window returns.
-        if self.window_visible(ctx) {
-            if let Some(tray) = self.tray.as_mut() {
-                tray.reset_notified();
-            }
-        }
 
         // 8. Geometry persistence + backdrop refresh triggers.
         self.track_window_geometry(ctx);
