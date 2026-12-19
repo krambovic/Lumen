@@ -202,7 +202,10 @@ pub async fn fetch_subscription_http(
             None
         } else {
             // DirectUrlOpener: GET outside an active TUN via physical /32 routes.
-            match crate::http_utils::direct_client(timeout_secs) {
+            let direct = tokio::task::spawn_blocking(move || {
+                crate::http_utils::subscription_direct_client(timeout_secs)
+            }).await.map_err(|e| SubscriptionFetcherError::Unavailable(e.to_string()))?;
+            match direct {
                 Ok((client, route)) => {
                     let client_ref = client;
                     return download_with_client(

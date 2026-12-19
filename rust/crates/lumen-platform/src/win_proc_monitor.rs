@@ -93,6 +93,21 @@ fn process_creation_time(handle: HANDLE) -> u64 {
     ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64
 }
 
+/// Keep worker traffic attributed to the core, separately from the UI.
+pub(crate) fn grouped_core_name(path: &str) -> Option<&'static str> {
+    if !path.get(path.len().saturating_sub(9)..)?.eq_ignore_ascii_case("Lumen.exe") {
+        return None;
+    }
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    if normalized.ends_with("/lumen-cores/sing-box/lumen.exe") {
+        Some("sing-box.exe")
+    } else if normalized.ends_with("/lumen-cores/xray/lumen.exe") {
+        Some("xray.exe")
+    } else {
+        None
+    }
+}
+
 /// Get exe name from PID. Cached per (pid, process creation time).
 #[cfg(windows)]
 fn pid_to_exe(pid: u32) -> String {
@@ -129,10 +144,8 @@ fn pid_to_exe(pid: u32) -> String {
         };
         if name.is_ok() {
             let full = String::from_utf16_lossy(&buffer[..size as usize]);
-            let exe = full
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or_default()
+            let exe = grouped_core_name(&full)
+                .unwrap_or_else(|| full.rsplit(['\\', '/']).next().unwrap_or_default())
                 .to_string();
             if state.pid_cache.len() >= PID_CACHE_MAX {
                 state.pid_cache.clear();

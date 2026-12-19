@@ -268,6 +268,7 @@ pub struct AppBridge {
     language: String,
     accent: String,
     filter_group: String,
+    recent_groups: Vec<String>,
     filter_text: String,
     sort_key: String,
     sort_asc: bool,
@@ -332,6 +333,42 @@ pub fn join_messages(errors: &[String], limit: usize) -> String {
     }
     shown.join("\n")
 }
+
+fn subscription_group_name(row: &Value) -> String {
+    ["group", "name"].iter().filter_map(|key| row[*key].as_str())
+        .find(|s| !s.is_empty()).unwrap_or("Default").to_owned()
+}
+
+fn remaining_source(state: &lumen_core::models::AppState, recent: &[String]) -> (String, String) {
+    let mut sources: Vec<_> = state.subscriptions.iter().map(|row| {
+        (subscription_group_name(row), row["id"].as_str().unwrap_or_default().to_owned())
+    }).collect();
+    let manual = state.manual_groups.iter().map(String::as_str)
+        .chain(state.nodes.iter().map(|node| node.group_or_default()));
+    let mut seen: HashSet<_> = sources.iter().map(|(name, _)| name.clone()).collect();
+    for group in manual {
+        if !group.is_empty() && !seen.contains(group) {
+            seen.insert(group.to_owned());
+            sources.push((group.to_owned(), String::new()));
+        }
+    }
+    recent.iter().rev().find_map(|name| sources.iter().find(|(group, _)| group == name))
+        .or_else(|| sources.first()).cloned().unwrap_or_default()
+}
+
+#[test]
+fn deletion_restores_the_most_recent_surviving_source() {
+    let mut state = lumen_core::models::AppState::default();
+    state.subscriptions.push(serde_json::json!({"group":"Sub","id":"s"}));
+    state.manual_groups.push("Work".into());
+    let history = ["Sub".into(), "Work".into(), "Gone".into()];
+    assert_eq!(remaining_source(&state, &history), ("Work".into(), String::new()));
+    state.manual_groups.clear();
+    assert_eq!(remaining_source(&state, &history), ("Sub".into(), "s".into()));
+    state.subscriptions.clear();
+    assert_eq!(remaining_source(&state, &history), Default::default());
+}
+
 
 /// Python `_node_source_caption` — where the node came from: its subscription,
 /// else a non-default group.
@@ -748,6 +785,7 @@ impl AppBridge {
             language,
             accent: "#0078D4".into(),
             filter_group: String::new(),
+            recent_groups: Vec::new(),
             filter_text: String::new(),
             sort_key: "manual".into(),
             sort_asc: true,
@@ -1073,48 +1111,47 @@ impl AppBridge {
 
     // ── controller event pump ──────────────────────────────────────────────
 
-    /// Drain controller `AppEvent`s into the cached UI state. The shell calls
-    /// this each frame.
-    pub fn pump(&mut self) {
+    /// Bound per-frame work even if producers outpace the renderer. Control
+    /// events have their own budget so a log burst cannot starve completions.
+    pub fn pump(&mut self) -> bool {
+        const DATA_BATCH: usize = 96;
+        const CONTROL_BATCH: usize = 32;
+        const MAX_DEFERRED: usize = 1024;
         self.pump_app_update_download();
-        // While a transition holds the controller, events whose handlers read
-        // it wait in `deferred_events`; status and transition events still
-        // reach the UI so the status ring spins during a connect.
-        let busy = self.controller.is_locked();
-        if !busy {
-            while let Some(event) = self.deferred_events.pop_front() {
+        for _ in 0..DATA_BATCH {
+            let busy = self.controller.is_locked();
+            if !busy && let Some(event) = self.deferred_events.pop_front() {
                 self.on_controller_event(event);
+                continue;
             }
-        }
-        loop {
             match self.event_rx.try_recv() {
                 Ok(event) if event.is_control() => continue,
                 Ok(event) if busy && !Self::lock_free_event(&event) => {
-                    self.deferred_events.push_back(event);
+                    if self.deferred_events.len() < MAX_DEFERRED {
+                        self.deferred_events.push_back(event);
+                    } else {
+                        self.needs_resync = true;
+                    }
                 }
                 Ok(event) => self.on_controller_event(event),
-                Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    self.needs_resync = true;
-                    continue;
-                }
-                Err(broadcast::error::TryRecvError::Closed)
-                | Err(broadcast::error::TryRecvError::Empty) => {
-                    break;
-                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => self.needs_resync = true,
+                Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
             }
         }
-        while let Ok(event) = self.control_rx.try_recv() {
-            if busy && !Self::lock_free_event(&event) {
+        for _ in 0..CONTROL_BATCH {
+            let Ok(event) = self.control_rx.try_recv() else { break };
+            if self.controller.is_locked() && !Self::lock_free_event(&event) {
                 self.deferred_events.push_back(event);
             } else {
                 self.on_controller_event(event);
             }
         }
-        if self.needs_resync && !busy {
-            // Recover from the latest state instead of replaying incomplete
-            // deltas from a receiver that fell behind a log burst.
+        self.flush_ui_logs();
+        if self.needs_resync && !self.controller.is_locked() {
             self.push_initial_snapshot();
         }
+        !self.event_rx.is_empty() || !self.control_rx.is_empty()
+            || (!self.deferred_events.is_empty() && !self.controller.is_locked())
     }
 
     fn lock_free_event(event: &AppEvent) -> bool {
@@ -1128,11 +1165,6 @@ impl AppBridge {
                 | AppEvent::SpeedNodeProgress { .. }
                 | AppEvent::TunAdminRequired
         )
-    }
-
-    fn queue_ui_log(&mut self, line: &str) {
-        self.pending_ui_logs.append(line.to_string());
-        self.flush_ui_logs();
     }
 
     /// Python `_flush_ui_logs` — parse pending lines into the log model.
@@ -1181,7 +1213,7 @@ impl AppBridge {
                 self.changes.subscriptions = true;
                 self.changes.onboarding = true;
             }
-            AppEvent::LogLine(line) => self.queue_ui_log(&line),
+            AppEvent::LogLine(line) => { self.pending_ui_logs.append(line); }
             AppEvent::Status { level, message } => {
                 self.on_status_message(level.to_owned(), message)
             }
@@ -5096,6 +5128,13 @@ impl AppBridge {
     /// Python `setNodeFilter`.
     pub fn set_node_filter(&mut self, group: &str, text: &str) {
         let old_group = self.filter_group.clone();
+        if old_group != group && !old_group.is_empty() {
+            self.recent_groups.retain(|name| name != &old_group);
+            self.recent_groups.push(old_group.clone());
+            if self.recent_groups.len() > 32 {
+                self.recent_groups.remove(0);
+            }
+        }
         self.filter_group = group.to_string();
         self.filter_text = text.to_string();
         {
@@ -5115,7 +5154,7 @@ impl AppBridge {
     fn apply_node_model(&mut self) {
         let controller = self.controller.lock();
         let nodes = self.sorted_nodes(self.filtered_nodes(&controller.state.nodes));
-        self.node_groups_cached = nodes.iter().map(|node| node.group.clone()).collect();
+        self.node_groups_cached = controller.state.nodes.iter().map(|node| node.group.clone()).collect();
         self.node_model.set_runtime_support(true);
         self.node_model
             .set_nodes(nodes, controller.state.selected_node_id.as_deref());
@@ -5281,6 +5320,20 @@ impl AppBridge {
         true
     }
 
+    fn restore_source_after_delete(&mut self, removed: &str) {
+        if self.filter_group != removed {
+            return;
+        }
+        // Read the post-delete state: UI snapshots still contain the deleted source.
+        let (group, id) = {
+            let controller = self.controller.lock();
+            remaining_source(&controller.state, &self.recent_groups)
+        };
+        self.set_selected_subscription_id(&id);
+        self.set_node_filter(&group, "");
+        self.recent_groups.retain(|name| name != removed);
+    }
+
     /// Python `deleteGroup`.
     pub fn delete_group(&mut self, name: &str) -> bool {
         let group = name.trim().to_string();
@@ -5290,6 +5343,7 @@ impl AppBridge {
         if !self.controller.lock().delete_group(&group) {
             return false;
         }
+        self.restore_source_after_delete(&group);
         self.changes.node_filters = true;
         self.notify(
             "success",
@@ -5866,9 +5920,17 @@ impl AppBridge {
         if target.is_empty() {
             return;
         }
-        self.controller
-            .lock()
-            .remove_subscription(&target, delete_nodes);
+        let removed = {
+            let mut controller = self.controller.lock();
+            let group = controller.state.subscriptions.iter()
+                .find(|row| row["url"].as_str() == Some(target.as_str()))
+                .map(subscription_group_name);
+            controller.remove_subscription(&target, delete_nodes);
+            group
+        };
+        if let Some(group) = removed {
+            self.restore_source_after_delete(&group);
+        }
         self.notify("info", "Подписка удалена");
     }
 
@@ -7468,6 +7530,23 @@ mod audit_bridge_tests {
         let storage = lumen_core::storage::StateStorage::new(root.path().join("state.json"));
         let controller = AppController::with_data_root(storage, root.path());
         (AppBridge::with_controller(controller), root)
+    }
+
+    #[test]
+    fn log_burst_leaves_time_for_rendering_and_drains_in_order() {
+        let (mut bridge, _root) = isolated_bridge();
+        {
+            let mut owner = bridge.controller.lock();
+            for index in 0..240 {
+                owner.log(&format!("fixture {index}"));
+            }
+        }
+        assert!(bridge.pump());
+        assert_eq!(bridge.log_model.row_count(), 96);
+        assert!(bridge.pump());
+        assert!(!bridge.pump());
+        assert_eq!(bridge.log_model.row_count(), 240);
+        assert!(bridge.log_model.entry_at(239).unwrap().message.contains("239"));
     }
 
     #[test]

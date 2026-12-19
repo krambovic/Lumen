@@ -32,8 +32,11 @@ pub struct TestConnection<'a> {
 }
 
 impl TestConnection<'_> {
-    fn bypass_tun(self) -> bool {
-        self.connected && self.active_session.is_some_and(|session| session.tun_mode)
+    fn bypass_tun(self, configured_tun: bool) -> bool {
+        // A running session owns its routes even while the connected flag
+        // changes. Only consult preferences before the snapshot is available.
+        self.active_session
+            .map_or(self.connected && configured_tun, |session| session.tun_mode)
     }
 }
 
@@ -203,7 +206,7 @@ impl WorkerService {
             return false;
         }
         let targets = target_kinds(&nodes, method);
-        let bypass = connection.bypass_tun();
+        let bypass = connection.bypass_tun(state.settings.tun_mode);
         let worker = if matches!(method, "http" | "real") {
             let Some(worker) = proxy_worker(state, nodes, method, bypass, connection, &mut emit) else {
                 return false;
@@ -257,7 +260,7 @@ impl WorkerService {
             return false;
         }
         let targets = target_kinds(&nodes, "speed");
-        let bypass = connection.bypass_tun();
+        let bypass = connection.bypass_tun(state.settings.tun_mode);
         let Some(worker) = proxy_worker(state, nodes, "speed", bypass, connection, &mut emit) else {
             return false;
         };
@@ -858,6 +861,17 @@ mod tests {
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn probes_follow_live_tun_routes_during_session_transitions() {
+        let mut session = ActiveSessionSnapshot { tun_mode: true, ..Default::default() };
+        assert!(TestConnection { active_session: Some(&session), ..Default::default() }.bypass_tun(false));
+        session.tun_mode = false;
+        let connected = TestConnection { connected: true, ..Default::default() };
+        assert!(!TestConnection { active_session: Some(&session), ..connected }.bypass_tun(true));
+        assert!(connected.bypass_tun(true));
+        assert!(!TestConnection::default().bypass_tun(true));
+    }
 
     #[test]
     fn speed_result_and_cancellation_update_history_and_save() {

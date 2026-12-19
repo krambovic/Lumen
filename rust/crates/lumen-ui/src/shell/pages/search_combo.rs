@@ -109,16 +109,10 @@ impl<'a> SearchCombo<'a> {
             Stroke::new(1.0, fade(if state.open { theme.accent } else { theme.border_solid })),
             StrokeKind::Inside,
         );
-        let chevron = painter.layout_no_wrap(
-            "\u{e70d}".to_owned(),
-            egui::FontId::proportional(12.0),
-            theme.text_muted,
-        );
-        let chevron_left = field.right() - 12.0 - chevron.size().x;
-        painter.galley(
-            pos2(chevron_left, field.center().y - chevron.size().y / 2.0),
-            chevron,
-            fade(theme.text_muted),
+        let chevron_left = field.right() - 25.0;
+        widgets::centered_symbol(
+            &painter, pos2(chevron_left + 6.5, field.center().y),
+            "\u{e70d}", 13.0, fade(theme.text_muted),
         );
         let selected = self.current.and_then(|index| self.labels.get(index).copied());
         let text = selected.unwrap_or(self.placeholder);
@@ -405,13 +399,7 @@ pub(super) fn preset_menu(
     };
     let radius = theme.radius_small as f32;
     ui.painter().rect(button, radius, fill, Stroke::new(1.0, theme.border_solid), StrokeKind::Inside);
-    ui.painter().text(
-        button.center(),
-        Align2::CENTER_CENTER,
-        "\u{e70d}",
-        egui::FontId::proportional(12.0),
-        theme.text_muted,
-    );
+    widgets::centered_symbol(ui.painter(), button.center(), "\u{e70d}", 13.0, theme.text_muted);
     let now = ctx.input(|input| input.time);
     if response.clicked() {
         state.open = !state.open;

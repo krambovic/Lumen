@@ -151,8 +151,9 @@ impl NodesPage {
                     theme.text_muted,
                 );
             });
-        if action == DialogAction::Accept && bridge.delete_group(group) {
-            self.choose_source(bridge, "Default", "");
+        let selected = bridge.node_filter_group() == group;
+        if action == DialogAction::Accept && bridge.delete_group(group) && selected {
+            self.sync_source_after_delete(bridge);
         }
         action == DialogAction::None
     }

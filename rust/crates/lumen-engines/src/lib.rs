@@ -6,6 +6,7 @@
 
 pub mod core_resource_updater;
 pub mod discord_proxy_manager;
+mod grouped_core;
 pub mod native_test_config;
 pub mod singbox;
 pub mod speed_test;

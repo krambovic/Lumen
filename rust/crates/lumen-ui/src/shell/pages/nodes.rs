@@ -182,6 +182,22 @@ impl NodesPage {
         bridge.set_node_filter(group, &self.query);
     }
 
+    fn sync_source_after_delete(&mut self, bridge: &AppBridge) {
+        self.query.clear();
+        self.picked.clear();
+        self.pick_order.clear();
+        self.anchor = None;
+        self.inspector_node = bridge.selected_subscription_id().is_empty();
+    }
+
+    fn remove_source(&mut self, bridge: &mut AppBridge, sub: &Value) {
+        let active = bridge.node_filter_group() == subscription::group(sub);
+        bridge.remove_subscription(field(sub, "url"), true);
+        if active {
+            self.sync_source_after_delete(bridge);
+        }
+    }
+
     fn open(&mut self, dialog: Dialog) {
         self.input.clear();
         self.second.clear();
@@ -204,14 +220,9 @@ impl NodesPage {
             .min((available - 238.0).max(100.0));
         toolbar_row(ui, 10.0, |ui| {
             // addMenu (280 px, icons) below the button.
-            let add = ui.add_sized(
-                [112.0, 32.0],
-                Button::new(
-                    RichText::new(format!("\u{e710}  {}", tr("Добавить", &[])))
-                        .color(theme.accent_text),
-                )
-                .fill(theme.accent),
-            );
+            let add = FluentButton::new(ButtonKind::Accent, "\u{e710}", &tr("Добавить", &[]))
+                .width(112.0)
+                .show(ui, theme);
             crate::shell::fluent_menu::dropdown(&add, theme, 280.0, |ui| {
                 use crate::shell::fluent_menu::{Item, separator};
                 if Item::new("\u{e71b}", &tr("Импорт подписки", &[])).show(ui, theme, true) {
@@ -251,7 +262,7 @@ impl NodesPage {
         let sort_width = (available - 345.0).clamp(100.0, 190.0);
         toolbar_row(ui, 8.0, |ui| {
             // moreMenu (290 px, icons) below the button.
-            let more = ui.add_sized([32.0, 32.0], Button::new("\u{e712}"));
+            let more = FluentButton::icon("\u{e712}", "").width(32.0).show(ui, theme);
             crate::shell::fluent_menu::dropdown(&more, theme, 290.0, |ui| {
                 use crate::shell::fluent_menu::{Item, separator};
                 let has_rows = bridge.node_model.row_count() > 0;
@@ -300,14 +311,12 @@ impl NodesPage {
                     .show(ui, theme, true)
                     && let Some(sub) = selected_sub
                 {
-                    bridge.remove_subscription(field(sub, "url"), true);
+                    self.remove_source(bridge, sub);
                 }
             });
-            if ui
-                .add_sized(
-                    [81.0, 32.0],
-                    Button::new(format!("\u{e724}  {}", tr("Пинг", &[]))),
-                )
+            if FluentButton::new(ButtonKind::Ghost, "\u{e724}", &tr("Пинг", &[]))
+                .width(81.0)
+                .show(ui, theme)
                 .clicked()
             {
                 let targets = self.targets(bridge);
@@ -317,11 +326,8 @@ impl NodesPage {
             }
             let key = bridge.node_sort_key();
             let ascending = bridge.node_sort_ascending();
-            if ui
-                .add_sized(
-                    [32.0, 32.0],
-                    Button::new(if ascending { "\u{e74a}" } else { "\u{e74b}" }),
-                )
+            if FluentButton::icon(if ascending { "\u{e74a}" } else { "\u{e74b}" }, "")
+                .show(ui, theme)
                 .fluent_tip(tr(
                     if ascending {
                         "По возрастанию"
@@ -389,7 +395,7 @@ impl NodesPage {
 
     fn shortcuts(&mut self, ui: &mut Ui, bridge: &mut AppBridge, qr_dialog_open: bool) {
         if qr_dialog_open
-            || ui.ctx().egui_wants_keyboard_input()
+            || ui.ctx().text_edit_focused()
             || egui::Popup::is_any_open(ui.ctx())
             || self.editor.is_open()
             || self.dialog.is_some()
@@ -400,14 +406,21 @@ impl NodesPage {
         if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::A)) {
             self.select_all(bridge);
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::V)) {
-            import_clipboard(bridge);
+        let (copy_requested, paste) = ui.input_mut(clipboard_shortcuts);
+        match paste {
+            Some(Paste::Text(text)) => bridge.import_clipboard_text(&text),
+            Some(Paste::Clipboard) => import_clipboard(bridge),
+            None => {}
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::C))
-            && self.picked.len() == 1
-            && let Some(id) = self.picked.iter().next()
-        {
-            copy(ui, bridge.copy_node_link(id));
+        if copy_requested && !self.picked.is_empty() {
+            let ids: Vec<_> = visible_ids(bridge).into_iter()
+                .filter(|id| self.picked.contains(id))
+                .collect();
+            match ids.as_slice() {
+                [] => {}
+                [id] => copy(ui, bridge.copy_node_link(id)),
+                _ => copy(ui, bridge.export_node_links(&ids)),
+            }
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
             self.delete(bridge);
@@ -881,57 +894,51 @@ impl NodesPage {
                                 let update_width = (ui.available_width()
                                     - if can_copy { 114.0 } else { 76.0 })
                                 .max(32.0);
-                                if ui
-                                    .add_sized(
-                                        [update_width, 32.0],
-                                        Button::new(format!("  {}", tr("Обновить", &[]))),
-                                    )
+                                if FluentButton::new(ButtonKind::Ghost, "\u{e72c}", &tr("Обновить", &[]))
+                                    .width(update_width)
+                                    .show(ui, theme)
                                     .clicked()
                                 {
                                     bridge.update_subscription(url);
                                 }
-                                if icon_button(ui, "", "Свойства подписки") {
+                                if icon_button(ui, theme, "", "Свойства подписки") {
                                     self.open_info(sub);
                                 }
-                                if can_copy && icon_button(ui, "", "Копировать ссылку")
+                                if can_copy && icon_button(ui, theme, "", "Копировать ссылку")
                                 {
                                     copy(ui, bridge.copy_text(url));
                                 }
-                                if ui
-                                    .add_sized([32.0, 32.0], Button::new(RichText::new("").color(theme.accent_text)).fill(theme.danger_fill))
+                                if FluentButton::new(ButtonKind::Danger, "\u{e74d}", "")
+                                    .width(32.0)
+                                    .show(ui, theme)
                                     .fluent_tip(tr("Удалить подписку (с серверами)", &[]))
                                     .clicked()
                                 {
-                                    bridge.remove_subscription(url, true);
+                                    self.remove_source(bridge, sub);
                                 }
                             });
                         } else if has_node {
-                            let active = Button::new(
-                                RichText::new(format!("  {}", tr("Установить как активный", &[])))
-                                    .color(theme.accent_text),
-                            )
-                            .fill(theme.accent);
-                            if ui.add_sized([ui.available_width(), 32.0], active).clicked() {
+                            if FluentButton::new(
+                                ButtonKind::Accent, "\u{e768}", &tr("Установить как активный", &[]),
+                            ).width(ui.available_width()).show(ui, theme).clicked() {
                                 bridge.select_node(&id);
                             }
                             ui.horizontal(|ui| {
                                 let edit_width = (ui.available_width() - 114.0).max(32.0);
-                                if ui
-                                    .add_sized(
-                                        [edit_width, 32.0],
-                                        Button::new(format!("  {}", tr("Редактировать", &[]))),
-                                    )
+                                if FluentButton::new(ButtonKind::Ghost, "\u{e70f}", &tr("Редактировать", &[]))
+                                    .width(edit_width)
+                                    .show(ui, theme)
                                     .clicked()
                                 {
                                     self.editor.edit(bridge, &id);
                                 }
-                                if icon_button(ui, "", "Пинг") {
+                                if icon_button(ui, theme, "", "Пинг") {
                                     bridge.ping_nodes(Some(&HashSet::from([id.clone()])));
                                 }
-                                if icon_button(ui, "", "Копировать ссылку") {
+                                if icon_button(ui, theme, "", "Копировать ссылку") {
                                     copy(ui, bridge.copy_node_link(&id));
                                 }
-                                if icon_button(ui, "", "Экспорт в QR-код") {
+                                if icon_button(ui, theme, "", "Экспорт в QR-код") {
                                     bridge.show_node_qr(&id);
                                 }
                             });
@@ -1112,8 +1119,8 @@ fn toolbar_row(ui: &mut Ui, spacing: f32, content: impl FnOnce(&mut Ui)) {
     );
 }
 
-fn icon_button(ui: &mut Ui, glyph: &str, label: &str) -> bool {
-    ui.add_sized([32.0, 32.0], Button::new(glyph))
+fn icon_button(ui: &mut Ui, theme: &Theme, glyph: &str, label: &str) -> bool {
+    FluentButton::icon(glyph, "").width(32.0).show(ui, theme)
         .fluent_tip(tr(label, &[]))
         .clicked()
 }
@@ -1126,9 +1133,17 @@ fn render_cell(ui: &mut Ui, theme: &Theme, model: &NodeListModel, row: usize, co
     };
     let text = match column {
         0 => {
-            flag::show(ui, &model.country_at(row), egui::vec2(24.0, 18.0), flag::FlagBorder::UnderSprite { radius: 3 });
+            let country = model.country_at(row);
+            let full_name = model.name_at(row);
+            let (symbol, name) = flag::split_symbol(&country, &full_name);
+            let size = egui::vec2(24.0, 18.0);
+            if symbol.is_empty() {
+                flag::show(ui, &country, size, flag::FlagBorder::UnderSprite { radius: 3 });
+            } else {
+                flag::show_symbol(ui, symbol, size);
+            }
             ui.add_space(8.0);
-            let name = model.name_at(row);
+            let name = name.to_owned();
             let description = model.description_at(row);
             if description.is_empty() {
                 // The QML Column is centred on the row; with no description
@@ -1168,11 +1183,11 @@ fn render_cell(ui: &mut Ui, theme: &Theme, model: &NodeListModel, row: usize, co
                     egui::FontId::proportional(15.0),
                     theme.accent,
                 );
-                let center = egui::pos2(rect.left() + 5.0 + galley.size().x / 2.0, rect.center().y);
-                let origin = center - galley.size() / 2.0;
+                let angle = turn * std::f32::consts::TAU;
+                let origin = rect.center()
+                    - egui::emath::Rot2::from_angle(angle) * galley.mesh_bounds.center().to_vec2();
                 ui.painter().add(
-                    egui::epaint::TextShape::new(origin, galley, theme.accent)
-                        .with_angle_and_anchor(turn * std::f32::consts::TAU, egui::Align2::CENTER_CENTER),
+                    egui::epaint::TextShape::new(origin, galley, theme.accent).with_angle(angle),
                 );
                 ui.ctx().request_repaint();
                 return;
@@ -1249,6 +1264,31 @@ fn field_value(value: &Value) -> String {
         other => other.to_string(),
     }
 }
+#[derive(Debug, PartialEq)]
+enum Paste {
+    Text(String),
+    Clipboard,
+}
+
+// Native integrations can replace Ctrl+C/V with semantic events. Consume
+// both forms once, preferring the paste payload over a second clipboard read.
+fn clipboard_shortcuts(input: &mut egui::InputState) -> (bool, Option<Paste>) {
+    let mut copy = input.consume_key(Modifiers::CTRL, Key::C);
+    let mut paste = input.consume_key(Modifiers::CTRL, Key::V).then_some(Paste::Clipboard);
+    input.events.retain_mut(|event| match event {
+        egui::Event::Copy => {
+            copy = true;
+            false
+        }
+        egui::Event::Paste(text) => {
+            paste = Some(Paste::Text(std::mem::take(text)));
+            false
+        }
+        _ => true,
+    });
+    (copy, paste)
+}
+
 fn copy(ui: &Ui, payload: Option<String>) {
     if let Some(text) = payload {
         ui.ctx().copy_text(text);
@@ -1460,7 +1500,60 @@ fn export_json(ui: &Ui, bridge: &mut AppBridge, id: &str, runtime: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_clipboard_events_are_handled_once() {
+        let mut input = egui::InputState::default();
+        input.events = vec![
+            egui::Event::Copy,
+            egui::Event::Paste("first\nsecond".into()),
+            egui::Event::Text("x".into()),
+        ];
+        let (copy, paste) = super::clipboard_shortcuts(&mut input);
+        assert!(copy);
+        assert_eq!(paste, Some(Paste::Text("first\nsecond".into())));
+        assert_eq!(super::clipboard_shortcuts(&mut input), (false, None));
+        assert_eq!(input.events.len(), 1);
+    }
+
     use super::*;
+
+    #[test]
+    fn paste_imports_a_node_copy_exports_it_and_search_keeps_paste() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = lumen_core::storage::StateStorage::new(dir.path().join("test.enc"));
+        let controller = lumen_app::app_controller::AppController::with_data_root(storage, dir.path());
+        let mut bridge = AppBridge::with_controller(controller);
+        let runtime = bridge.runtime_handle();
+        let _entered = runtime.enter();
+        assert!(bridge.controller().lock().load());
+        let ctx = egui::Context::default();
+        let mut page = NodesPage::default();
+        let link = "vless://00000000-0000-0000-0000-000000000001@example.org:443?security=tls";
+        ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Paste(link.into())],
+            ..Default::default()
+        }, |ui| page.shortcuts(ui, &mut bridge, false)).textures_delta.clear();
+        let nodes = bridge.controller().lock().state.nodes.clone();
+        assert_eq!(nodes.len(), 1);
+        page.picked.insert(nodes[0].id.clone());
+        bridge.node_model.set_nodes(nodes, None);
+        let mut output = ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Copy],
+            ..Default::default()
+        }, |ui| page.shortcuts(ui, &mut bridge, false));
+        output.textures_delta.clear();
+        assert!(output.platform_output.commands.iter().any(|cmd| {
+            matches!(cmd, egui::OutputCommand::CopyText(text) if text.starts_with("vless://"))
+        }));
+        let mut search = String::new();
+        for events in [vec![], vec![egui::Event::Paste("query".into())]] {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.text_edit_singleline(&mut search).request_focus();
+                page.shortcuts(ui, &mut bridge, false);
+            }).textures_delta.clear();
+        }
+        assert_eq!(search, "query");
+    }
 
     #[test]
     fn only_primary_drag_selects_rows_until_release() {

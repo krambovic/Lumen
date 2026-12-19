@@ -90186,10 +90186,10 @@
 "nodes": [
 {
 "name": "proxy",
-"scheme": "vless",
+"scheme": "auto",
 "server": "one.example",
 "port": 443,
-"link": "{\"protocol\":\"singbox_config\",\"tag\":\"proxy\",\"remarks\":\"proxy\",\"singbox_config\":{\"outbounds\":[{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"one\",\"two\"]},{\"type\":\"direct\",\"tag\":\"direct\"},{\"type\":\"vless\",\"tag\":\"one\",\"server\":\"one.example\",\"server_port\":443,\"uuid\":\"u1\"},{\"type\":\"trojan\",\"tag\":\"two\",\"server\":\"two.example\",\"server_port\":443,\"password\":\"p2\"}],\"route\":{\"final\":\"proxy\"}},\"__lumen_scheme\":\"vless\",\"__lumen_server\":\"one.example\",\"__lumen_port\":443}",
+"link": "{\"protocol\":\"singbox_config\",\"tag\":\"proxy\",\"remarks\":\"proxy\",\"singbox_config\":{\"outbounds\":[{\"type\":\"selector\",\"tag\":\"proxy\",\"outbounds\":[\"one\",\"two\"]},{\"type\":\"direct\",\"tag\":\"direct\"},{\"type\":\"vless\",\"tag\":\"one\",\"server\":\"one.example\",\"server_port\":443,\"uuid\":\"u1\"},{\"type\":\"trojan\",\"tag\":\"two\",\"server\":\"two.example\",\"server_port\":443,\"password\":\"p2\"}],\"route\":{\"final\":\"proxy\"}},\"__lumen_scheme\":\"auto\",\"__lumen_server\":\"one.example\",\"__lumen_port\":443}",
 "outbound": {
 "protocol": "singbox_config",
 "tag": "proxy",
@@ -90227,7 +90227,7 @@
 }
 },
 "remarks": "proxy",
-"__lumen_scheme": "vless",
+"__lumen_scheme": "auto",
 "__lumen_server": "one.example",
 "__lumen_port": 443
 },
@@ -90243,7 +90243,7 @@
 "speed_history": [],
 "sort_order": 0,
 "subscription_id": "",
-"description": "",
+"description": "Автовыбор лучших серверов",
 "source_key": "",
 "_validate": null,
 "_normalized": {
@@ -90285,7 +90285,7 @@
 }
 },
 "remarks": "proxy",
-"__lumen_scheme": "vless",
+"__lumen_scheme": "auto",
 "__lumen_server": "one.example",
 "__lumen_port": 443
 }
@@ -90393,10 +90393,10 @@
 "nodes": [
 {
 "name": "Автовыбор сервера",
-"scheme": "hysteria",
+"scheme": "auto",
 "server": "nl42.7geo7.ru",
 "port": 1450,
-"link": "{\"protocol\":\"singbox_config\",\"tag\":\"Автовыбор сервера\",\"remarks\":\"Автовыбор сервера\",\"singbox_config\":{\"outbounds\":[{\"type\":\"urltest\",\"tag\":\"Автовыбор сервера\",\"outbounds\":[\"hy-one\"],\"interval\":\"3m\"},{\"type\":\"hysteria\",\"tag\":\"hy-one\",\"server\":\"nl42.7geo7.ru\",\"server_port\":1450,\"auth_str\":\"secret\"},{\"type\":\"direct\",\"tag\":\"direct\"}],\"route\":{\"final\":\"Автовыбор сервера\"}},\"__lumen_scheme\":\"hysteria\",\"__lumen_server\":\"nl42.7geo7.ru\",\"__lumen_port\":1450}",
+"link": "{\"protocol\":\"singbox_config\",\"tag\":\"Автовыбор сервера\",\"remarks\":\"Автовыбор сервера\",\"singbox_config\":{\"outbounds\":[{\"type\":\"urltest\",\"tag\":\"Автовыбор сервера\",\"outbounds\":[\"hy-one\"],\"interval\":\"3m\"},{\"type\":\"hysteria\",\"tag\":\"hy-one\",\"server\":\"nl42.7geo7.ru\",\"server_port\":1450,\"auth_str\":\"secret\"},{\"type\":\"direct\",\"tag\":\"direct\"}],\"route\":{\"final\":\"Автовыбор сервера\"}},\"__lumen_scheme\":\"auto\",\"__lumen_server\":\"nl42.7geo7.ru\",\"__lumen_port\":1450}",
 "outbound": {
 "protocol": "singbox_config",
 "tag": "Автовыбор сервера",
@@ -90427,7 +90427,7 @@
 }
 },
 "remarks": "Автовыбор сервера",
-"__lumen_scheme": "hysteria",
+"__lumen_scheme": "auto",
 "__lumen_server": "nl42.7geo7.ru",
 "__lumen_port": 1450
 },
@@ -90443,7 +90443,7 @@
 "speed_history": [],
 "sort_order": 0,
 "subscription_id": "",
-"description": "",
+"description": "Автовыбор лучших серверов",
 "source_key": "",
 "_validate": null,
 "_normalized": {
@@ -90478,7 +90478,7 @@
 }
 },
 "remarks": "Автовыбор сервера",
-"__lumen_scheme": "hysteria",
+"__lumen_scheme": "auto",
 "__lumen_server": "nl42.7geo7.ru",
 "__lumen_port": 1450
 }

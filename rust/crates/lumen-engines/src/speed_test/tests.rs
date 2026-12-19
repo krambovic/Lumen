@@ -25,6 +25,18 @@ fn test_node(id: &str, scheme: &str, outbound: Value) -> Node {
 }
 
 #[test]
+fn probes_never_fall_back_to_tun_for_unprepared_hosts() {
+    let worker = SpeedTestWorker::new(vec![], "xray.exe");
+    *worker.bypass.lock().unwrap() = Some(Arc::new(WindowsPingBypass::new(true, None, None)));
+    let mut xray = json!({"settings":{"vnext":[{"address":"node.example"}]}});
+    assert!(worker.apply_direct_ip_to_outbound(&mut xray, "node.example").is_err());
+    let mut native = json!({"outbounds":[{"server":"node.example"}]});
+    assert!(worker.pin_native_targets(&mut native).is_err());
+    let mut peers = json!({"endpoints":[{"peers":[{"address":"peer.example"}]}]});
+    assert!(worker.pin_native_targets(&mut peers).is_err());
+}
+
+#[test]
 fn test_panicking_node_reports_failure_and_completes_progress() {
     let node = test_node("panic-node", "vless", json!({}));
     let worker = SpeedTestWorker::new(vec![node.clone()], "xray.exe");

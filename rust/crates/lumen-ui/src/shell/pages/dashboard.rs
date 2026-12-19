@@ -22,6 +22,26 @@ const ROUTING_CARD_HEIGHT: f32 = 60.0;
 /// 44 px server rows, 2 px apart.
 const ROW_PITCH: f32 = 46.0;
 
+fn group_strip(ui: &mut Ui, tabs: impl FnOnce(&mut Ui)) -> egui::scroll_area::ScrollAreaOutput<()> {
+    let strip = ui.scope(|ui| {
+        ui.style_mut().always_scroll_the_only_direction = true;
+        ScrollArea::horizontal()
+            .id_salt("dashboard-groups")
+            .scroll_source(egui::scroll_area::ScrollSource::ALL)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .auto_shrink([false, true])
+            .show(ui, tabs)
+    }).inner;
+    // The enclosing vertical scroll area must not clamp wheel motion at
+    // its own edge while the pointer is over a scrollable tab strip.
+    let limit = strip.content_size.x - strip.inner_rect.width();
+    if limit > 0.5 && ui.rect_contains_pointer(strip.inner_rect) {
+        let x = strip.state.clamped_offset().x.clamp(0.0, limit);
+        crate::shell::wheel::report_room(ui.ctx(), strip.inner_rect, x, limit - x);
+    }
+    strip
+}
+
 #[derive(Default)]
 pub(super) struct DashboardPage {
     query: String,
@@ -225,7 +245,8 @@ impl DashboardPage {
                 text_width,
             );
             let country = bridge.selected_node_flag_country().to_string();
-            let flag_width = if country.is_empty() { 0.0 } else { 42.0 };
+            let (symbol, name) = flag::split_symbol(&country, &name);
+            let flag_width = if country.is_empty() && symbol.is_empty() { 0.0 } else { 42.0 };
             let title = widgets::elided(
                 ui,
                 &name,
@@ -249,7 +270,11 @@ impl DashboardPage {
                     vec2(32.0, 24.0),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(flag_rect), |ui| {
-                    flag::show(ui, &country, vec2(32.0, 24.0), flag::FlagBorder::UnderSprite { radius: 3 });
+                    if symbol.is_empty() {
+                        flag::show(ui, &country, vec2(32.0, 24.0), flag::FlagBorder::UnderSprite { radius: 3 });
+                    } else {
+                        flag::show_symbol(ui, symbol, vec2(32.0, 24.0));
+                    }
                 });
             }
             painter.galley(
@@ -327,7 +352,8 @@ impl DashboardPage {
                 widgets::section_title(ui, theme, &tr("Серверы", &[]));
             });
             let mut groups = bridge.group_options();
-            for subscription in bridge.subscriptions() {
+            let subscriptions = bridge.subscriptions();
+            for subscription in &subscriptions {
                 let group = subscription["group"]
                     .as_str()
                     .filter(|value| !value.is_empty())
@@ -339,67 +365,68 @@ impl DashboardPage {
             }
             let current = bridge.node_filter_group();
             // Group tabs: the underline marks the active group (Fluent pivot).
-            ScrollArea::horizontal()
-                .id_salt("dashboard-groups")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (group, label) in std::iter::once(("", tr("Все", &[])))
-                            .chain(groups.iter().map(|name| (name.as_str(), name.clone())))
-                        {
-                            let active = group == current;
-                            let size = theme.font_normal as f32;
-                            let tab_font = if active {
-                                semibold(size)
-                            } else {
-                                FontId::proportional(size)
-                            };
-                            let text_width =
-                                widgets::galley(ui, &label, tab_font, theme.text).size().x;
-                            let (rect, _) =
-                                ui.allocate_exact_size(vec2(text_width + 20.0, 34.0), Sense::hover());
-                            let id = Id::unique(("dashboard-group-tab", group));
-                            let tab = widgets::hit(ui, rect, id);
-                            let (font, color) = if active {
-                                (semibold(size), theme.text)
-                            } else if tab.hovered() {
-                                (FontId::proportional(size), theme.text)
-                            } else {
-                                (FontId::proportional(size), theme.text_muted)
-                            };
-                            let text = widgets::galley(ui, &label, font, color);
-                            ui.painter().galley(
-                                rect.center() - text.size() / 2.0 - vec2(0.0, 2.0),
-                                text,
-                                color,
+            group_strip(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (group, label) in std::iter::once(("", tr("Все", &[])))
+                        .chain(groups.iter().map(|name| (name.as_str(), name.clone())))
+                    {
+                        let active = group == current;
+                        let size = theme.font_normal as f32;
+                        let tab_font = if active {
+                            semibold(size)
+                        } else {
+                            FontId::proportional(size)
+                        };
+                        let text_width =
+                            widgets::galley(ui, &label, tab_font, theme.text).size().x;
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(text_width + 20.0, 34.0), Sense::hover());
+                        let id = Id::unique(("dashboard-group-tab", group));
+                        let tab = widgets::hit(ui, rect, id);
+                        let (font, color) = if active {
+                            (semibold(size), theme.text)
+                        } else if tab.hovered() {
+                            (FontId::proportional(size), theme.text)
+                        } else {
+                            (FontId::proportional(size), theme.text_muted)
+                        };
+                        let text = widgets::galley(ui, &label, font, color);
+                        ui.painter().galley(
+                            rect.center() - text.size() / 2.0 - vec2(0.0, 2.0),
+                            text,
+                            color,
+                        );
+                        let underline = motion::follow(
+                            ui.ctx(),
+                            theme,
+                            id.with("underline"),
+                            if active { (text_width - 4.0).max(16.0) } else { 0.0 },
+                            theme.anim_fast as f32 * 2.0,
+                            motion::ease_out_cubic,
+                        );
+                        if underline > 0.5 {
+                            ui.painter().rect_filled(
+                                Rect::from_center_size(
+                                    pos2(rect.center().x, rect.bottom() - 3.5),
+                                    vec2(underline, 3.0),
+                                ),
+                                1.5,
+                                theme.accent,
                             );
-                            let underline = motion::follow(
-                                ui.ctx(),
-                                theme,
-                                id.with("underline"),
-                                if active { (text_width - 4.0).max(16.0) } else { 0.0 },
-                                theme.anim_fast as f32 * 2.0,
-                                motion::ease_out_cubic,
-                            );
-                            if underline > 0.5 {
-                                ui.painter().rect_filled(
-                                    Rect::from_center_size(
-                                        pos2(rect.center().x, rect.bottom() - 3.5),
-                                        vec2(underline, 3.0),
-                                    ),
-                                    1.5,
-                                    theme.accent,
-                                );
-                            }
-                            if tab.clicked() {
-                                self.selection.clear();
-                                bridge.set_node_filter(group, "");
-                            }
                         }
-                    });
+                        if tab.clicked() {
+                            self.selection.clear();
+                            let id = subscriptions.iter().find(|sub| {
+                                sub["group"].as_str().filter(|g| !g.is_empty())
+                                    .or_else(|| sub["name"].as_str()).unwrap_or("Default") == group
+                            }).and_then(|sub| sub["id"].as_str()).unwrap_or_default();
+                            bridge.set_selected_subscription_id(id);
+                            bridge.set_node_filter(group, "");
+                        }
+                    }
                 });
+            });
             // `Layout.topMargin: -10`: the divider sits right under the tabs.
             ui.add_space(-5.0);
             let (divider, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
@@ -461,11 +488,9 @@ impl DashboardPage {
                         ui.painter()
                             .rect_filled(quick, theme.radius_small as f32, theme.card_hover);
                     }
-                    ui.painter().text(
-                        pos2(quick.left() + 21.0, quick.center().y),
-                        egui::Align2::CENTER_CENTER,
-                        "\u{e945}",
-                        FontId::proportional(16.0),
+                    widgets::centered_symbol(
+                        ui.painter(), pos2(quick.left() + 21.0, quick.center().y),
+                        "\u{e945}", 18.0 * theme.font_scale as f32,
                         theme.accent,
                     );
                     two_lines(
@@ -541,6 +566,7 @@ impl DashboardPage {
             .collect::<Vec<_>>()
             .join(" · ");
         let country = model.country_at(index);
+        let (symbol, name) = flag::split_symbol(&country, &name);
         let row_id = Id::unique(("dashboard-server-row", id));
         let row = widgets::hit(ui, rect, row_id);
         let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&row));
@@ -571,7 +597,11 @@ impl DashboardPage {
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(flag_rect), |ui| {
             ui.multiply_opacity(dim);
-            flag::show(ui, &country, vec2(22.0, 16.0), flag::FlagBorder::Over { radius: 2 });
+            if symbol.is_empty() {
+                flag::show(ui, &country, vec2(22.0, 16.0), flag::FlagBorder::Over { radius: 2 });
+            } else {
+                flag::show_symbol(ui, symbol, vec2(22.0, 16.0));
+            }
         });
         let latency = if ping < 0 {
             "—".to_string()
@@ -1008,6 +1038,50 @@ fn column(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_tabs_scroll_with_vertical_wheel_and_mouse_drag() {
+        use egui::{Event, MouseWheelSource, MouseWheelUnit, PointerButton, RawInput, TouchPhase};
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            let mut offset = 0.0;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 120.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let strip = group_strip(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for n in 0..12 {
+                            let (rect, _) = ui.allocate_exact_size(vec2(90.0, 34.0), Sense::hover());
+                            let _ = widgets::hit(ui, rect, Id::unique(("tab", n)));
+                        }
+                    });
+                });
+                offset = strip.state.clamped_offset().x;
+            });
+            output.textures_delta.clear();
+            offset
+        };
+        let pos = pos2(180.0, 18.0);
+        frame(vec![]);
+        frame(vec![Event::PointerMoved(pos)]);
+        let wheel = frame(vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -6.0),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(wheel > 0.0);
+        frame(vec![Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+        }]);
+        frame(vec![Event::PointerMoved(pos2(150.0, 18.0))]);
+        let dragged = frame(vec![Event::PointerMoved(pos2(90.0, 18.0))]);
+        assert!(dragged > wheel + 20.0);
+    }
 
     #[test]
     fn dashboard_formats_rate_and_volume_at_binary_unit_boundaries() {

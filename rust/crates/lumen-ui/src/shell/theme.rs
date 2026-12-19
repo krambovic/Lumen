@@ -1834,8 +1834,7 @@ fn icon_font_candidates() -> Vec<PathBuf> {
         }
     }
     paths.push(
-        lumen_core::constants::base_dir()
-            .join("assets")
+        lumen_core::constants::assets_dir()
             .join("fonts")
             .join("SegoeIcons.ttf"),
     );
@@ -1896,6 +1895,12 @@ fn load_fonts_once(family: &str) -> &'static LoadedFonts {
             }
         }
 
+        // The subset maps only UI icons. Keep Segoe as a fallback for
+        // legacy glyphs outside the filled set.
+        definitions.font_data.insert(
+            "Fluent Filled".into(),
+            FontData::from_static(include_bytes!("../../assets/fluent-filled.ttf")).into(),
+        );
         let icon_font = icon_font_candidates().iter().find_map(read_font_file)
             .map_or_else(
                 || FontData::from_static(include_bytes!(
@@ -1934,8 +1939,11 @@ fn load_fonts_once(family: &str) -> &'static LoadedFonts {
             if let Some(index) = fonts.iter().position(|name| name == stem) {
                 fonts[..=index].rotate_right(1);
             }
+            fonts.insert(1, "Fluent Filled".into());
             definitions.families.insert(FontFamily::Name(family.into()), fonts);
         }
+        // Keep the text face first: egui takes line metrics from that face.
+        proportional.insert(1, "Fluent Filled".into());
         definitions
             .families
             .insert(FontFamily::Proportional, proportional);

@@ -20,6 +20,29 @@ pub(crate) fn galley(ui: &Ui, text: &str, font: FontId, color: Color32) -> Arc<G
     ui.painter().layout_no_wrap(text.to_owned(), font, color)
 }
 
+/// Align visible ink instead of including the fallback font's line spacing.
+pub(crate) fn centered_symbol(
+    painter: &egui::Painter, center: egui::Pos2, glyph: &str, size: f32, color: Color32,
+) {
+    let layout = painter.layout_no_wrap(glyph.to_owned(), FontId::proportional(size), color);
+    centered_galley(painter, center, layout, color);
+}
+
+pub(crate) fn centered_galley(
+    painter: &egui::Painter, center: egui::Pos2, layout: Arc<Galley>, color: Color32,
+) {
+    let bounds = layout.mesh_bounds;
+    if bounds.is_finite() {
+        painter.galley(center - bounds.center().to_vec2(), layout, color);
+    }
+}
+
+pub(crate) fn symbol(ui: &mut Ui, glyph: &str, size: f32, color: Color32) -> Response {
+    let (slot, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    centered_symbol(ui.painter(), slot.center(), glyph, size, color);
+    response
+}
+
 /// Single-line text elided with an ellipsis (`elide: Text.ElideRight`).
 pub(crate) fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
@@ -237,8 +260,8 @@ impl<'a> FluentButton<'a> {
         if !self.enabled {
             ink = ink.gamma_multiply(0.45);
         }
-        let glyph =
-            (!self.glyph.is_empty()).then(|| galley(ui, self.glyph, FontId::proportional(size), ink));
+        let icon_size = (if self.icon_only || self.text.is_empty() { 17.0 } else { 16.0 }) * theme.font_scale as f32;
+        let glyph = (!self.glyph.is_empty()).then_some(icon_size);
         let label_font = if standard {
             FontId::proportional(size)
         } else {
@@ -251,7 +274,7 @@ impl<'a> FluentButton<'a> {
         } else {
             0.0
         };
-        let content = glyph.as_ref().map_or(0.0, |galley| galley.size().x)
+        let content = glyph.unwrap_or_default()
             + gap
             + label.as_ref().map_or(0.0, |galley| galley.size().x);
         let width = self.width.unwrap_or(if self.icon_only {
@@ -327,13 +350,10 @@ impl<'a> FluentButton<'a> {
             }
             let painter = ui.painter().with_clip_rect(body.intersect(ui.clip_rect()));
             let mut x = (body.center().x - content / 2.0).max(body.left() + 4.0);
-            if let Some(glyph) = glyph {
-                painter.galley(
-                    pos2(x, body.center().y - glyph.size().y / 2.0),
-                    glyph.clone(),
-                    ink,
-                );
-                x += glyph.size().x + gap;
+            if let Some(size) = glyph {
+                let center = if label.is_none() { body.center() } else { pos2(x + size / 2.0, body.center().y) };
+                centered_symbol(&painter, center, self.glyph, size, ink);
+                x += size + gap;
             }
             if let Some(label) = label {
                 painter.galley(pos2(x, body.center().y - label.size().y / 2.0), label, ink);
@@ -409,19 +429,9 @@ pub(crate) fn combo<S: AsRef<str>>(
             label,
             theme.text,
         );
-        let chevron = galley(
-            ui,
-            "\u{e70d}",
-            FontId::proportional(12.0),
-            theme.text_muted.gamma_multiply(dim),
-        );
-        ui.painter().galley(
-            pos2(
-                rect.right() - 12.0 - chevron.size().x,
-                rect.center().y - chevron.size().y / 2.0,
-            ),
-            chevron,
-            theme.text_muted,
+        centered_symbol(
+            ui.painter(), pos2(rect.right() - 18.0, rect.center().y),
+            "\u{e70d}", 13.0, theme.text_muted.gamma_multiply(dim),
         );
     }
 
@@ -482,13 +492,7 @@ pub(crate) fn combo<S: AsRef<str>>(
 
 /// `FluentCombo.qml` chevron for stock `egui::ComboBox` fields.
 pub(crate) fn combo_chevron(ui: &Ui, rect: Rect, _visuals: &egui::style::WidgetVisuals, _open: bool) {
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "\u{e70d}",
-        FontId::proportional(12.0),
-        ui.visuals().widgets.noninteractive.fg_stroke.color,
-    );
+    centered_symbol(ui.painter(), rect.center(), "\u{e70d}", 13.0, _visuals.text_color());
 }
 
 /// Shows a stock `egui::ComboBox` (added by `show`) whose field fill fades
@@ -690,6 +694,28 @@ impl StatusRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_icons_use_visible_bounds_at_multiple_scales() {
+        let ctx = egui::Context::default();
+        let theme = Theme::resolve(&Default::default());
+        super::super::theme::apply_fonts(&ctx, &theme);
+        for scale in [1.0, 1.25, 1.5] {
+            ctx.set_pixels_per_point(scale);
+            for glyph in ["\u{e72c}", "\u{e712}", "\u{e946}", "\u{e8c8}", "\u{e74d}", "\u{e768}", "\u{e70d}", "\u{e767}"] {
+                let center = pos2(61.0, 39.0);
+                let mut output = ctx.run_pass(Default::default(), |ctx| {
+                    centered_symbol(&ctx.debug_painter(), center, glyph, 16.0, theme.text);
+                });
+                output.textures_delta.clear();
+                assert!(output.shapes.iter().any(|shape| {
+                    let Shape::Text(text) = &shape.shape else { return false };
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    ink.is_positive() && ink.center().distance(center) <= 0.75
+                }), "{glyph} at scale {scale}");
+            }
+        }
+    }
 
     #[test]
     fn status_ring_spins_in_the_target_direction_and_settles_at_the_top() {

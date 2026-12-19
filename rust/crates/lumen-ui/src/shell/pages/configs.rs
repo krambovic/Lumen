@@ -430,15 +430,6 @@ fn profile_picker(
             .selected_text(label)
             .width(width)
             .truncate()
-            .icon(|ui, rect, visuals, _| {
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    "\u{e70d}",
-                    FontId::proportional(12.0),
-                    visuals.text_color(),
-                );
-            })
             .show_ui(ui, |ui| {
                 for item in items {
                     let path = field(item, "value");
@@ -540,7 +531,7 @@ fn editor_toolbar(
                 )
                 .clicked();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.label(RichText::new("\u{e8a5}").size(16.0).color(theme.text_muted));
+                    crate::shell::widgets::symbol(ui, "\u{e8a5}", 16.0, theme.text_muted);
                     let file = if editor.file.is_empty() {
                         "--"
                     } else {
@@ -700,7 +691,7 @@ fn editor_status(ui: &mut Ui, theme: &Theme, editor: &mut Editor) {
                             "error" => "\u{ea39}",
                             _ => "\u{e946}",
                         };
-                        ui.label(RichText::new(glyph).size(14.0).color(color));
+                        crate::shell::widgets::symbol(ui, glyph, 14.0, color);
                     }
                     ui.add(
                         egui::Label::new(

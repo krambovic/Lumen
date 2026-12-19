@@ -324,7 +324,10 @@ fn process_name_from_metadata(
         } else {
             process_path.as_str()
         };
-        let mut name = ntpath_basename(source).trim().to_string();
+        let mut name = crate::win_proc_monitor::grouped_core_name(source)
+            .unwrap_or_else(|| ntpath_basename(source))
+            .trim()
+            .to_string();
         if name.is_empty() {
             name = source.to_string();
         }
@@ -994,6 +997,14 @@ mod tests {
         assert_eq!((result[0].upload, result[0].download), (0, 0));
         assert_eq!(result[1].exe, "Системный трафик");
         assert_eq!(result[1].connections, 1);
+    }
+
+    #[test]
+    fn grouped_workers_are_distinct_from_the_ui() {
+        use crate::win_proc_monitor::grouped_core_name;
+        assert_eq!(grouped_core_name(r"C:\Lumen\Lumen.exe"), None);
+        assert_eq!(grouped_core_name(r"C:\core\lumen-cores\Xray\Lumen.exe"), Some("xray.exe"));
+        assert_eq!(grouped_core_name("target/debug/lumen-cores/sing-box/Lumen.exe"), Some("sing-box.exe"));
     }
 
     #[test]

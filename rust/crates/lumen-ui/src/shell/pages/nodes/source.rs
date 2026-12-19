@@ -4,7 +4,7 @@
 #[allow(unused_imports)]
 use crate::shell::widgets::FluentTip;
 use egui::{
-    Align2, Color32, FontId, Id, Popup, PopupCloseBehavior, Rect, RectAlign, ScrollArea, Sense,
+    Color32, FontId, Id, Popup, PopupCloseBehavior, Rect, RectAlign, ScrollArea, Sense,
     Stroke, Ui, pos2, text::LayoutJob, vec2,
 };
 use lumen_core::i18n::tr;
@@ -20,7 +20,7 @@ use crate::view_models::AppBridge;
 enum Entry {
     All { active: bool },
     Header(String),
-    Sub { index: usize, title: String, segments: Vec<(String, Color32)>, bar: Option<(f32, Color32)>, count: String, active: bool },
+    Sub { index: usize, title: String, segments: Vec<(String, Color32)>, bar: Option<(f32, Color32)>, count: String, expired: bool, active: bool },
     Group { name: String, active: bool, deletable: bool },
 }
 
@@ -29,6 +29,7 @@ enum Choice {
     Sub(usize),
     Group(String),
     DeleteGroup(String),
+    DeleteSubscription(usize),
     Import,
     NewGroup,
 }
@@ -86,7 +87,7 @@ impl NodesPage {
                 vec![(tr("Серверов: {count}", &[("count", &count)]), theme.text_muted)]
             });
         // RowLayout: 12 px left, 10 px right, 10 px spacing.
-        let chevron = ui.painter().layout_no_wrap("\u{e70d}".into(), FontId::proportional(11.0), theme.text_muted);
+        let chevron_width = 13.0;
         let inner_left = rect.left() + 12.0;
         let inner_right = rect.right() - 10.0;
         let title = widgets::elided(
@@ -99,13 +100,12 @@ impl NodesPage {
         let painter = ui.painter();
         painter.galley(pos2(inner_left, rect.center().y - title.size().y / 2.0), title.clone(), theme.text);
         let line_left = inner_left + title.size().x + 10.0;
-        let line_width = (inner_right - chevron.size().x - 10.0 - line_left).max(0.0);
+        let line_width = (inner_right - chevron_width - 10.0 - line_left).max(0.0);
         let line = line_galley(ui, theme, &segments, line_width);
         painter.galley(pos2(line_left, rect.center().y - line.size().y / 2.0), line, theme.text_muted);
-        painter.galley(
-            pos2(inner_right - chevron.size().x, rect.center().y - chevron.size().y / 2.0),
-            chevron,
-            theme.text_muted,
+        widgets::centered_symbol(
+            painter, pos2(inner_right - chevron_width / 2.0, rect.center().y),
+            "\u{e70d}", chevron_width, theme.text_muted,
         );
 
         let entries = entries(theme, bridge, subscriptions, selected_sub, group);
@@ -128,7 +128,7 @@ impl NodesPage {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ScrollArea::vertical()
                     .id_salt("nodes-source-list")
-                    .max_height(440.0)
+                    .max_height((ui.ctx().content_rect().height() - 160.0).clamp(80.0, 440.0))
                     .show(ui, |ui| {
                         for (index, entry) in entries.iter().enumerate() {
                             if index > 0 {
@@ -144,21 +144,20 @@ impl NodesPage {
                 let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().rect_filled(line, 0.0, theme.divider);
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if FluentButton::new(ButtonKind::Ghost, "\u{e71b}", &tr("Импорт подписки", &[]))
+                let width = ui.available_width();
+                for (icon, label, action) in [
+                    ("\u{e71b}", "Импорт подписки", Choice::Import),
+                    ("\u{e8f4}", "Новая группа", Choice::NewGroup),
+                ] {
+                    if FluentButton::new(ButtonKind::Ghost, icon, &tr(label, &[]))
+                        .width(width)
                         .show(ui, theme)
                         .clicked()
                     {
-                        choice = Some(Choice::Import);
+                        choice = Some(action);
                     }
-                    if FluentButton::new(ButtonKind::Ghost, "\u{e8f4}", &tr("Новая группа", &[]))
-                        .show(ui, theme)
-                        .clicked()
-                    {
-                        choice = Some(Choice::NewGroup);
-                    }
-                });
+                    ui.add_space(4.0);
+                }
                 if choice.is_some() {
                     ui.close();
                 }
@@ -173,6 +172,11 @@ impl NodesPage {
             }
             Some(Choice::Group(name)) => self.choose_source(bridge, &name, ""),
             Some(Choice::DeleteGroup(name)) => self.open(Dialog::DeleteGroup(name)),
+            Some(Choice::DeleteSubscription(index)) => {
+                if let Some(sub) = subscriptions.get(index) {
+                    self.remove_source(bridge, sub);
+                }
+            }
             Some(Choice::Import) => self.open(Dialog::Subscription),
             Some(Choice::NewGroup) => self.open(Dialog::Group),
             None => {}
@@ -202,6 +206,7 @@ fn entries(
             title: if name.is_empty() { tr("Подписка", &[]) } else { name.to_string() },
             segments: status.segments(theme),
             bar: status.bar().map(|fraction| (fraction, status.traffic_color(theme))),
+            expired: status.expired() && !field(sub, "url").is_empty(),
             count: sub["node_count"].as_u64().unwrap_or(0).to_string(),
             active: !selected_id.is_empty() && selected_id == field(sub, "id"),
         });
@@ -267,8 +272,8 @@ fn entry_row(ui: &mut Ui, theme: &Theme, entry: &Entry, index: usize) -> Option<
     }
     let (title, segments, bar, count, active) = match entry {
         Entry::All { active } => (tr("Все серверы", &[]), &[][..], None, None, *active),
-        Entry::Sub { title, segments, bar, count, active, .. } => {
-            (title.clone(), segments.as_slice(), *bar, Some(count.as_str()), *active)
+        Entry::Sub { title, segments, bar, count, expired, active, .. } => {
+            (title.clone(), segments.as_slice(), *bar, (!*expired).then_some(count.as_str()), *active)
         }
         Entry::Group { name, active, .. } => (name.clone(), &[][..], None, None, *active),
         Entry::Header(_) => unreachable!(),
@@ -299,24 +304,26 @@ fn entry_row(ui: &mut Ui, theme: &Theme, entry: &Entry, index: usize) -> Option<
     // Right side: the delete button (groups, on hover) and the server count.
     let mut right = rect.right() - 8.0;
     let mut choice = None;
-    if let Entry::Group { name, deletable: true, .. } = entry
-        && hovered
-    {
+    let remove = match entry {
+        Entry::Group { name, deletable: true, .. } if hovered =>
+            Some((Choice::DeleteGroup(name.clone()), "Удалить выбранную группу")),
+        Entry::Sub { index, expired: true, .. } =>
+            Some((Choice::DeleteSubscription(*index), "Удалить подписку (с серверами)")),
+        _ => None,
+    };
+    if let Some((action, tip)) = remove {
         let button = Rect::from_min_size(pos2(right - 28.0, rect.center().y - 14.0), vec2(28.0, 28.0));
         let delete = ui.interact(button, Id::unique(("nodes-source-delete", index)), Sense::click());
         if delete.hovered() {
             ui.painter().rect_filled(button, theme.radius_small as f32, theme.control_fill_hover);
         }
-        ui.painter().text(
-            button.center(),
-            Align2::CENTER_CENTER,
-            "\u{e74d}",
-            FontId::proportional(theme.font_normal as f32),
-            theme.text,
+        widgets::centered_symbol(
+            ui.painter(), button.center(), "\u{e74d}", 17.0 * theme.font_scale as f32,
+            if delete.hovered() { theme.danger } else { theme.text },
         );
-        let delete = delete.fluent_tip(tr("Удалить выбранную группу", &[]));
+        let delete = delete.fluent_tip(tr(tip, &[]));
         if delete.clicked() {
-            choice = Some(Choice::DeleteGroup(name.clone()));
+            choice = Some(action);
         }
         right -= 28.0 + 10.0;
     }

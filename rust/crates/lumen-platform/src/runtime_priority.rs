@@ -2,23 +2,23 @@
 
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, NORMAL_PRIORITY_CLASS,
+    ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, NORMAL_PRIORITY_CLASS,
     SetPriorityClass,
 };
 
 #[cfg(windows)]
-pub const CORE_RUN_PRIORITY_FLAG: u32 = ABOVE_NORMAL_PRIORITY_CLASS.0;
+pub const CORE_RUN_PRIORITY_FLAG: u32 = HIGH_PRIORITY_CLASS.0;
 #[cfg(not(windows))]
 pub const CORE_RUN_PRIORITY_FLAG: u32 = 0;
 
-/// Raise a normal-priority Lumen UI process to above normal.
+/// High is the highest non-realtime class. Leave explicit lower priorities alone.
 #[cfg(windows)]
 pub fn prioritize_lumen_ui() -> bool {
     // The pseudo-handle refers to the current process and needs no close.
     unsafe {
         let process = GetCurrentProcess();
-        GetPriorityClass(process) == NORMAL_PRIORITY_CLASS.0
-            && SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS).is_ok()
+        [NORMAL_PRIORITY_CLASS.0, ABOVE_NORMAL_PRIORITY_CLASS.0].contains(&GetPriorityClass(process))
+            && SetPriorityClass(process, HIGH_PRIORITY_CLASS).is_ok()
     }
 }
 
@@ -39,6 +39,7 @@ mod tests {
         const CHILD: &str = "LUMEN_TEST_PRIORITY_CHILD";
         if std::env::var_os(CHILD).is_some() {
             assert!(prioritize_lumen_ui());
+            assert_eq!(unsafe { GetPriorityClass(GetCurrentProcess()) }, HIGH_PRIORITY_CLASS.0);
             assert!(!prioritize_lumen_ui());
             return Ok(());
         }

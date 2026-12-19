@@ -748,7 +748,7 @@ fn normalize_vless_vision_object(value: &mut Value) {
         return;
     }
     let flow = json_str_or(map.get("flow"), "").trim().to_lowercase();
-    if flow != "xtls-rprx-vision" {
+    if !matches!(flow.as_str(), "xtls-rprx-vision" | "xtls-rprx-vision-udp443") {
         return;
     }
     let tls_enabled = map
@@ -765,6 +765,9 @@ fn normalize_vless_vision_object(value: &mut Value) {
     // Encryption is actually present.
     if !tls_enabled && !encryption_enabled {
         map.shift_remove("flow");
+    } else {
+        // The udp443 suffix is an Xray client option, not a sing-box flow.
+        map.insert("flow".into(), json!("xtls-rprx-vision"));
     }
 }
 
@@ -2592,6 +2595,22 @@ mod tests {
     fn vmess_unsupported_security_is_rejected() {
         let mut value = json!({"type": "vmess", "security": "aes-256-cfb"});
         assert!(normalize_vmess_security(&mut value).is_err());
+    }
+
+    #[test]
+    fn vision_udp443_is_normalized_only_in_singbox_runtime() {
+        let mut config = json!({"outbounds": [
+            {"type":"vless","flow":"xtls-rprx-vision-udp443","tls":{"enabled":true}},
+            {"type":"vless","flow":"xtls-rprx-vision-udp443"},
+            {"type":"vless","flow":" XTLS-RPRX-VISION-UDP443 ","encryption":"test"},
+            {"protocol":"vless","flow":"xtls-rprx-vision-udp443"}
+        ]});
+        normalize_vless_vision(&mut config);
+        let rows = &config["outbounds"];
+        assert_eq!(rows[0]["flow"], "xtls-rprx-vision");
+        assert!(rows[1].get("flow").is_none());
+        assert_eq!(rows[2]["flow"], "xtls-rprx-vision");
+        assert_eq!(rows[3]["flow"], "xtls-rprx-vision-udp443");
     }
 
     #[test]

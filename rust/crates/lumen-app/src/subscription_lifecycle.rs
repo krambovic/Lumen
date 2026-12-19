@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::node_service::{NodeEvent, NodeService};
 use crate::subscription_cache::{
-    FetchOutcome, current_parser, find_subscription, mark_fetch, timestamp,
+    FetchOutcome, current_parser, find_subscription, mark_fetch, snapshot_key, timestamp,
 };
 use crate::subscription_service::{
     PreparedSubscription, SubscriptionApplyResult, SubscriptionTarget, reconcile_subscription,
@@ -23,6 +23,21 @@ use crate::subscription_worker::{SubscriptionDownload, SubscriptionJob, Subscrip
 const STALE_PARSER: &str =
     "Ответ 304 не обновляет устаревший результат парсера; требуется полная загрузка";
 const APPLY_FAILED: &str = "Не удалось применить подписку";
+
+fn merge_response_info(record: &mut Value, response: &mut SubscriptionResponse) {
+    let mut info = record["userinfo"].as_object().cloned().unwrap_or_default();
+    for key in [
+        "_lumen_applied",
+        "_lumen_group",
+        "_lumen_effective_url",
+        "_lumen_response_meta",
+        "_lumen_not_modified",
+    ] {
+        response.userinfo.shift_remove(key);
+    }
+    merge_subscription_info(&mut info, std::mem::take(&mut response.userinfo));
+    record["userinfo"] = Value::Object(info);
+}
 
 impl NodeService<'_> {
     /// Apply a finished download on the state owner and emit one save request.
@@ -89,6 +104,10 @@ impl NodeService<'_> {
             if let Some(index) = existing {
                 let record = &mut self.state.subscriptions[index];
                 let outcome = if current_parser(record) {
+                    // A 304 without an explicit quota header must preserve stored counters.
+                    if response.headers.contains_key("subscription-userinfo") {
+                        merge_response_info(record, response);
+                    }
                     FetchOutcome::NotModified
                 } else {
                     result.errors.push(STALE_PARSER.into());
@@ -145,19 +164,9 @@ impl NodeService<'_> {
                 record["name"] = json!(group);
                 record["group"] = json!(group);
                 record["node_count"] = json!(result.node_count);
+                record["snapshot_key"] = json!(snapshot_key(job, &self.state.settings));
                 record["updated_at"] = json!(timestamp(now));
-                let mut info = record["userinfo"].as_object().cloned().unwrap_or_default();
-                for key in [
-                    "_lumen_applied",
-                    "_lumen_group",
-                    "_lumen_effective_url",
-                    "_lumen_response_meta",
-                    "_lumen_not_modified",
-                ] {
-                    response.userinfo.shift_remove(key);
-                }
-                merge_subscription_info(&mut info, std::mem::take(&mut response.userinfo));
-                record["userinfo"] = Value::Object(info);
+                merge_response_info(record, response);
                 mark_fetch(record, response, FetchOutcome::Applied, now);
                 result.subscription_id = Some(id);
                 record_changed = true;

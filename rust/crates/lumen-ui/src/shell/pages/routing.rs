@@ -378,26 +378,17 @@ impl RoutingPage {
                         bridge.set_discord_proxy(value);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("\u{e767}")
-                                    .size(theme.font_normal as f32)
-                                    .color(if discord {
-                                        theme.accent
-                                    } else {
-                                        theme.text_muted
-                                    }),
-                            );
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(text("Discord Voice", theme));
-                                caption(
-                                    ui,
-                                    theme,
-                                    if tun { DISCORD_TUN_HINT } else { DISCORD_HINT },
-                                );
-                            });
+                        let size = 20.0 * theme.font_scale as f32;
+                        let (icon, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+                        let labels = ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(text("Discord Voice", theme));
+                            caption(ui, theme, if tun { DISCORD_TUN_HINT } else { DISCORD_HINT });
                         });
+                        crate::shell::widgets::centered_symbol(
+                            ui.painter(), egui::pos2(icon.center().x, labels.response.rect.center().y),
+                            "\u{e767}", size, if discord { theme.accent } else { theme.text_muted },
+                        );
                     });
                 });
             });
@@ -713,6 +704,7 @@ fn rules(ui: &mut Ui, theme: &Theme, bridge: &mut AppBridge, processes: bool) {
                     vec2(ui.available_width().max(0.0), theme.control_height as f32),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        ui.add_space(14.0);
                         ui.add(egui::Label::new(text(&value, theme)).truncate())
                             .fluent_tip(&value);
                     },

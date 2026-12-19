@@ -965,6 +965,10 @@ isolated profile and captures it:
   last one to save wins.
 
 ## Tooling notes for agents
+- Run `cargo run` from `rust/`. Local executables in `rust/target/debug`
+  and `rust/target/release` use `windows/core` and `windows/assets` directly.
+  Use `cargo run -- --resource-paths` to print the resolved default paths
+  without opening the app. Profile and installer paths are unchanged.
 - Never put double curly braces in tool arguments (they get mangled);
   build strings with concatenation instead of `format!` escapes.
 - Capture full cargo output with

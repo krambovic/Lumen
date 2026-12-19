@@ -70,10 +70,13 @@ impl Status {
         }
     }
 
+    pub(super) fn expired(&self) -> bool {
+        self.days.is_some_and(|days| days <= 0) || self.state.trim().eq_ignore_ascii_case("expired")
+    }
+
     fn fraction(&self) -> Option<f32> {
         let limit = self.limit.filter(|limit| *limit > 0.0)?;
-        self.days
-            .is_none_or(|days| days > 0)
+        (!self.expired())
             .then(|| (self.used.unwrap_or(0.0) / limit).clamp(0.0, 1.0) as f32)
     }
 
@@ -95,7 +98,7 @@ impl Status {
     /// " · ".
     pub(super) fn segments(&self, theme: &Theme) -> Vec<(String, Color32)> {
         let mut segments = Vec::new();
-        let expired = self.days.is_some_and(|days| days <= 0);
+        let expired = self.expired();
         if let Some(used) = self.used.filter(|_| !expired) {
             if let Some(limit) = self.limit.filter(|limit| *limit > 0.0) {
                 let text = format!("{} {}", bytes(used), tr("из {total}", &[("total", &bytes(limit))]));
@@ -104,7 +107,7 @@ impl Status {
                 segments.push((tr("Безлимитный трафик", &[]), theme.success));
             }
         }
-        if let Some(days) = self.days {
+        if let Some(days) = if expired { Some(0) } else { self.days } {
             let (text, color) = if days <= 0 {
                 (tr("Подписка истекла", &[]), theme.danger)
             } else {
@@ -435,6 +438,16 @@ fn bytes(mut number: f64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn deletion_is_only_offered_for_expired_subscriptions() {
+        for info in [json!({"userStatus":"EXPIRED"}), json!({"expire":1})] {
+            assert!(Status::new(&json!({"userinfo":info})).expired());
+        }
+        for info in [json!({"userStatus":"disabled"}), json!({"isActive":false}), json!({"expire":0})] {
+            assert!(!Status::new(&json!({"userinfo":info})).expired());
+        }
+    }
 
     #[test]
     fn subscription_accepts_epoch_milliseconds_and_limits_traffic() {

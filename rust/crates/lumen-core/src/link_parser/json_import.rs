@@ -344,21 +344,12 @@ fn resolve_auto_selector_payload(
                 py_int_or(target_server.get("server_port"), 0).unwrap_or(0)
             }
         };
-        let lumen_scheme = if target_kind == "hy2" {
-            "hysteria2"
-        } else if target_kind == "hy" {
-            "hysteria"
-        } else if target_kind == "openvpn-client" {
-            "openvpn"
-        } else {
-            target_kind.as_str()
-        };
         return Some(json!({
             "protocol": "singbox_config",
             "tag": name,
             "remarks": name,
             "singbox_config": config,
-            "__lumen_scheme": lumen_scheme,
+            "__lumen_scheme": "auto",
             "__lumen_server": server,
             "__lumen_port": port,
         }));

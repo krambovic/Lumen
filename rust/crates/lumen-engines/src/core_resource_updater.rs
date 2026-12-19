@@ -36,7 +36,7 @@ use lumen_core::models::{int_field, str_field};
 use lumen_core::path_utils::resolve_configured_path;
 use lumen_core::pyjson;
 use lumen_core::zip_utils::safe_extract_zip;
-use lumen_platform::subprocess::{hidden_command, run_merged};
+use lumen_platform::subprocess::{hidden_command, check_core};
 
 use crate::discord_proxy_manager::{
     DROUTE_LEGACY_VERSION, droute_dir, get_droute_bundle_version, verify_bundled_droute,
@@ -703,7 +703,7 @@ fn validate_geodata_with_xray(staging: &Path, region: &str) -> Result<()> {
         .arg(&config_path)
         .env("XRAY_LOCATION_ASSET", staging)
         .current_dir(&exe_dir);
-    let result = run_merged(command, 20.0)?;
+    let result = check_core(command, 20.0)?;
     if result.returncode != 0 {
         let detail = result.output_text().trim().to_string();
         bail!("Xray rejected downloaded geodata: {detail}");

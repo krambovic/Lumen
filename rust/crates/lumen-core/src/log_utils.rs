@@ -175,6 +175,12 @@ pub fn classify_log_level(text: &str) -> &'static str {
 fn humanize(body: &str, level: &str) -> (String, String, String) {
     let low = body.to_lowercase();
     let pair = |m: &str, d: &str| (m.to_string(), format!("{d}{body}"), String::new());
+    if low.contains("initialize cache-file: timeout") || low.contains("sing-box cache is locked") {
+        return pair(
+            "Файл кэша sing-box занят.",
+            "Закройте предыдущий экземпляр Lumen или sing-box и повторите подключение. ",
+        );
+    }
     if let Some(caps) = PORT_RE.captures(body) {
         if any_in(&low, &["занят", "in use", "already", "bind"]) {
             let port = caps[1].to_string();
@@ -280,6 +286,16 @@ pub fn parse_log_line(line: &str, timestamp: Option<DateTime<Local>>) -> LogEntr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_timeout_explains_the_lock_before_generic_exit_handling() {
+        let entry = parse_log_line(
+            "[sing-box] sing-box exited during startup: FATAL[0009] start service: initialize cache-file: timeout",
+            None,
+        );
+        assert_eq!(entry.message, "Файл кэша sing-box занят.");
+        assert!(entry.details.contains("initialize cache-file: timeout"));
+    }
 
     #[test]
     fn port_conflict_is_humanized() {

@@ -186,7 +186,7 @@ def test_singbox_subscription_imports_all_proxy_outbounds() -> None:
 
     assert errors == []
     assert [(node.scheme, node.server, node.port, node.name) for node in nodes] == [
-        ("vless", "one.example", 443, "proxy"),
+        ("auto", "one.example", 443, "proxy"),
         ("vless", "one.example", 443, "one"),
         ("trojan", "two.example", 443, "two"),
     ]
@@ -213,7 +213,7 @@ def test_singbox_selector_imports_autoselect_as_full_config_node() -> None:
     auto = nodes[0]
     assert (auto.name, auto.scheme, auto.server, auto.port) == (
         "Автовыбор сервера",
-        "hysteria",
+        "auto",
         "nl42.7geo7.ru",
         1450,
     )

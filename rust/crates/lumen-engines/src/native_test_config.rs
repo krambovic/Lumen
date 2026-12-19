@@ -112,6 +112,7 @@ pub fn build_native_test_config(node: &Node, port: i64) -> Result<Value> {
     }
     // Full imported documents need the same OpenVPN endpoint migration as normal
     // connections; otherwise only their ping/speed checks retain obsolete outbounds.
+    crate::singbox::config_builder::normalize_vless_vision(&mut config);
     normalize_openvpn_outbounds(&mut config)?;
     // No provider listeners, shared cache, services or OS interfaces in tests.
     if let Some(object) = config.as_object_mut() {
@@ -423,6 +424,18 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(error, "AUTO test has no proxy group member");
+    }
+
+    #[test]
+    fn native_probe_normalizes_xray_vision_suffix_without_editing_profile() {
+        let node = node_with(json!({
+            "protocol":"singbox_config",
+            "singbox_config":{"outbounds":[{"type":"vless","tag":"proxy",
+                "tls":{"enabled":true},"flow":"xtls-rprx-vision-udp443"}]}
+        }));
+        let config = build_native_test_config(&node, 19085).unwrap();
+        assert_eq!(config["outbounds"][0]["flow"], "xtls-rprx-vision");
+        assert_eq!(node.outbound["singbox_config"]["outbounds"][0]["flow"], "xtls-rprx-vision-udp443");
     }
 
     #[test]

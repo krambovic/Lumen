@@ -674,7 +674,7 @@ impl Onboarding {
                 FontId::proportional(14.0 * scale),
                 glyph_color,
             );
-            painter.galley(center - glyph.size() / 2.0, glyph, glyph_color);
+            super::widgets::centered_galley(&painter, center, glyph, glyph_color);
 
             let label_color = motion::follow_color(
                 &ctx,
@@ -1106,13 +1106,9 @@ impl Onboarding {
                                 FontId::proportional(14.0),
                                 theme.text_faint,
                             );
-                            ui.painter().galley(
-                                pos2(
-                                    response.rect.left() + 12.0,
-                                    response.rect.center().y - glyph.size().y / 2.0,
-                                ),
-                                glyph,
-                                theme.text_faint,
+                            super::widgets::centered_galley(
+                                ui.painter(), pos2(response.rect.left() + 19.0, response.rect.center().y),
+                                glyph, theme.text_faint,
                             );
                             if response.has_focus() || response.lost_focus() {
                                 self.typing = true;
@@ -2289,7 +2285,7 @@ impl Choice<'_> {
             );
             let ink = if self.selected { theme.accent_text } else { theme.text_muted };
             let glyph = lay(ui, self.glyph, FontId::proportional(16.0), ink);
-            painter.galley(icon.center() - glyph.size() / 2.0, glyph, ink);
+            super::widgets::centered_galley(&painter, icon.center(), glyph, ink);
             x += 36.0 + 14.0;
         }
 
@@ -2411,7 +2407,7 @@ fn feature_tile(
     let top = rect.center().y - row / 2.0;
     let x = rect.left() + 14.0;
     let title_height = title.size().y;
-    ui.painter().galley(pos2(x, top + 2.0), icon, theme.accent);
+    super::widgets::centered_galley(ui.painter(), pos2(x + 11.0, rect.center().y), icon, theme.accent);
     ui.painter().galley(pos2(x + 22.0 + 14.0, top), title, theme.text);
     ui.painter().galley(
         pos2(x + 22.0 + 14.0, top + title_height + 3.0),
@@ -2677,7 +2673,7 @@ fn accent_dot(
             FontId::proportional(if selected { 10.0 } else { 11.0 }),
             ink,
         );
-        ui.painter().galley(center - glyph.size() / 2.0, glyph, ink);
+        super::widgets::centered_galley(ui.painter(), center, glyph, ink);
     } else {
         ui.painter().circle_filled(center, radius, tint);
     }
@@ -2751,7 +2747,7 @@ fn group_card(ui: &mut Ui, theme: &Theme, group: &serde_json::Value) {
         let x = row.left() + 16.0;
         if !glyph.is_empty() {
             let icon = lay(ui, glyph, FontId::proportional(18.0), theme.accent);
-            ui.painter().galley(pos2(x, top + 2.0), icon, theme.accent);
+            super::widgets::centered_galley(ui.painter(), pos2(x + 11.0, row.center().y), icon, theme.accent);
         }
         ui.painter().galley(pos2(x + 22.0 + 14.0, top), title, theme.text);
         ui.painter()
@@ -2799,18 +2795,15 @@ fn summary_row(
     let column = key.size().y + 1.0 + value.size().y;
     let top = rect.center().y - column / 2.0;
     let key_height = key.size().y;
-    ui.painter()
-        .galley(pos2(x, rect.center().y - icon.size().y / 2.0), icon, theme.accent);
+    super::widgets::centered_galley(
+        ui.painter(), pos2(x + icon.size().x / 2.0, rect.center().y), icon, theme.accent,
+    );
     ui.painter().galley(pos2(text_x, top), key, theme.text_faint);
     ui.painter()
         .galley(pos2(text_x, top + key_height + 1.0), value, theme.text);
-    ui.painter().galley(
-        pos2(
-            rect.right() - 14.0 - chevron.size().x,
-            rect.center().y - chevron.size().y / 2.0,
-        ),
-        chevron,
-        theme.text_faint,
+    super::widgets::centered_galley(
+        ui.painter(), pos2(rect.right() - 14.0 - chevron.size().x / 2.0, rect.center().y),
+        chevron, theme.text_faint,
     );
     response.clicked()
 }
@@ -3112,10 +3105,8 @@ fn option_group(ui: &mut Ui, theme: &Theme, salt: &str, rows: &[Toggle<'_>]) -> 
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(opacity);
         let icon = lay(ui, row.glyph, FontId::proportional(18.0), theme.accent);
-        painter.galley(
-            pos2(strip.left() + 16.0, strip.center().y - icon.size().y / 2.0),
-            icon,
-            theme.accent,
+        super::widgets::centered_galley(
+            &painter, pos2(strip.left() + 27.0, strip.center().y), icon, theme.accent,
         );
         let column = title.size().y + 3.0 + text.size().y;
         let top = strip.center().y - column / 2.0;

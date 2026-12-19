@@ -135,6 +135,17 @@ pub fn build_runtime_xray_config(
     text: &str,
     state: &mut AppState,
     node_id: Option<&str>,
+    emit: impl FnMut(XrayRuntimeEvent),
+) -> Result<XrayRuntimeConfig> {
+    build_runtime_xray_config_with_routing(&state.routing.clone(), source_path, text, state, node_id, emit)
+}
+
+pub(crate) fn build_runtime_xray_config_with_routing(
+    routing: &lumen_core::models::RoutingSettings,
+    source_path: &Path,
+    text: &str,
+    state: &mut AppState,
+    node_id: Option<&str>,
     mut emit: impl FnMut(XrayRuntimeEvent),
 ) -> Result<XrayRuntimeConfig> {
     let selected = node_id.and_then(|id| state.nodes.iter().position(|node| node.id == id));
@@ -236,7 +247,7 @@ pub fn build_runtime_xray_config(
             }
         }
         // Full AUTO profiles own their observatory and balancer routing.
-        apply_gui_overrides(&mut payload, state, &mut emit);
+        apply_gui_overrides(&mut payload, state, routing, &mut emit);
     }
 
     let (socks_port, http_port, _) = extract_xray_runtime_ports(&payload);
@@ -274,10 +285,11 @@ pub fn build_runtime_xray_config(
 fn apply_gui_overrides(
     payload: &mut Value,
     state: &AppState,
+    routing: &lumen_core::models::RoutingSettings,
     emit: &mut impl FnMut(XrayRuntimeEvent),
 ) {
     let settings = &state.settings;
-    let routing = routing_with_ip_preference(&state.routing.to_dict(), settings.prefer_ipv6);
+    let routing = routing_with_ip_preference(&routing.to_dict(), settings.prefer_ipv6);
     apply_xray_gui_routing(payload, &routing, &settings.to_dict());
     if settings.enable_xray_fragment {
         let patched = apply_xray_outbound_fragment(

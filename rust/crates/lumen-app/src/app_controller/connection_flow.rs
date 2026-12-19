@@ -253,7 +253,9 @@ impl AppController {
             .map_err(|error| error.to_string())?;
         let node_id = node.map(|node| node.id.clone());
         let mut events = Vec::new();
-        let result = crate::xray_runtime_service::build_runtime_xray_config(
+        let routing = self.runtime.effective_routing(&self.state.routing);
+        let result = crate::xray_runtime_service::build_runtime_xray_config_with_routing(
+            &routing,
             &source_path,
             &text,
             &mut self.state,
@@ -282,7 +284,7 @@ impl AppController {
         settings: Option<&AppSettings>,
     ) -> RoutingSettings {
         let settings = settings.unwrap_or(&self.state.settings);
-        let routing = routing.unwrap_or(&self.state.routing);
+        let routing = self.runtime.effective_routing(routing.unwrap_or(&self.state.routing));
         let routing_value =
             lumen_core::routing_runtime::routing_with_ip_preference(&routing.to_dict(), settings.prefer_ipv6);
         RoutingSettings::from_dict(&routing_value)

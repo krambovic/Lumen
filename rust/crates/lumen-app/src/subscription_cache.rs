@@ -2,10 +2,11 @@
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use lumen_core::constants::SUBSCRIPTION_PARSER_REVISION;
-use lumen_core::models::{AppState, Node, int_field, str_field};
+use lumen_core::models::{AppSettings, AppState, Node, int_field, str_field};
 use lumen_core::secret_scrubber::scrub_text;
 use lumen_core::subscription::response::SubscriptionResponse;
 use rand::Rng;
+use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
 
 use crate::subscription_worker::{SubscriptionJob, SubscriptionJobKind};
@@ -25,14 +26,19 @@ fn snapshot_matches(record: &Value, nodes: &[Node]) -> bool {
     let expected = int_field(record, "node_count", -1);
     let id = str_field(record, "id");
     let id = id.trim();
-    // Legacy records without a snapshot count or ID still accept validators.
-    expected < 0
-        || id.is_empty()
-        || nodes
-            .iter()
-            .filter(|node| node.subscription_id.trim() == id)
-            .count() as i64
-            == expected
+    expected > 0
+        && !id.is_empty()
+        && nodes.iter().filter(|node| node.subscription_id.trim() == id).count() as i64 == expected
+}
+
+// A 304 cannot rebuild a differently filtered snapshot. Use the job's request
+// settings and the filters actually used by reconcile_subscription at apply time.
+pub(crate) fn snapshot_key(job: &SubscriptionJob, settings: &AppSettings) -> String {
+    let inputs = json!([
+        job.url, job.user_agent, job.hwid, job.use_real_hwid, job.converter_url,
+        job.client_profile, settings.subscription_include_regex, settings.subscription_exclude_regex,
+    ]);
+    format!("{:x}", Sha256::digest(inputs.to_string().as_bytes()))
 }
 
 /// Capture settings and validators before dispatching a background request.
@@ -78,9 +84,11 @@ fn configure_with_record(
         !name.eq_ignore_ascii_case("if-none-match")
             && !name.eq_ignore_ascii_case("if-modified-since")
     });
-    if let Some(record) =
-        record.filter(|record| current_parser(record) && snapshot_matches(record, &state.nodes))
-    {
+    if let Some(record) = record.filter(|record| {
+        current_parser(record)
+            && record["snapshot_key"].as_str() == Some(snapshot_key(job, settings).as_str())
+            && snapshot_matches(record, &state.nodes)
+    }) {
         job.etag = str_field(record, "etag");
         job.last_modified = str_field(record, "last_modified");
     }
@@ -233,6 +241,9 @@ mod tests {
             ..Default::default()
         };
         let mut job = SubscriptionJob::new(URL.into(), SubscriptionJobKind::Update);
+        configure_job(&state, &mut job, None);
+        assert!(job.etag.is_empty());
+        state.subscriptions[0]["snapshot_key"] = json!(snapshot_key(&job, &state.settings));
         configure_job(&state, &mut job, None);
         assert_eq!(job.etag, "cached");
         assert_eq!(job.last_modified, "date");

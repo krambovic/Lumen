@@ -1749,9 +1749,7 @@ def _resolve_auto_selector_payload(selector: dict[str, Any], tag_map: dict[str, 
             "tag": name,
             "remarks": name,
             "singbox_config": config,
-            "__lumen_scheme": "hysteria2" if target_kind == "hy2" else (
-                "hysteria" if target_kind == "hy" else ("openvpn" if target_kind == "openvpn-client" else target_kind)
-            ),
+            "__lumen_scheme": "auto",
             "__lumen_server": server,
             "__lumen_port": port,
         }

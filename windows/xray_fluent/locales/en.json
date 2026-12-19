@@ -1270,6 +1270,7 @@
   "Нельзя запустить Lumen: одновременно работает другой VPN/прокси-клиент — {names}. Отключите или закройте {names2} и повторите запуск.": "Lumen cannot start: another VPN/proxy client is running at the same time — {names}. Disable or close {names2} and try again.",
   "Нельзя запустить Lumen: уже работает другой VPN/прокси-клиент. Отключите или закройте его и повторите запуск.": "Lumen cannot start: another VPN/proxy client is already running. Disable or close it and try again.",
   "Подключено: {name}": "Connected: {name}",
+  "Файлы маршрутизации отсутствуют или повреждены. Временно включено «Всё через VPN». Обновите geoip/geosite.": "Routing files are missing or damaged. Temporarily using All through VPN. Update geoip/geosite.",
   "Файлы маршрутизации выбранного региона отсутствуют или повреждены. Обновите geoip/geosite и повторите подключение.": "Routing files for the selected region are missing or damaged. Update geoip/geosite and connect again.",
   "Попробуйте включить «Загружать подписки через прокси/TUN» в Настройки → Подписки.": "Try enabling “Download subscriptions via proxy/TUN” in Settings → Subscriptions.",
   "Загрузка через прокси/TUN уже включена — проверьте подключение Lumen или временно отключите эту настройку.": "Downloading via proxy/TUN is already enabled — check the Lumen connection or temporarily disable this setting.",

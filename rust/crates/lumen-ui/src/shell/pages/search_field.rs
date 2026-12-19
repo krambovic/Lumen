@@ -1,4 +1,4 @@
-use egui::{Align, Button, Frame, RichText, Sense, Stroke, TextEdit, Ui, vec2};
+use egui::{Align, Frame, RichText, Sense, Stroke, TextEdit, Ui, vec2};
 
 use crate::shell::theme::Theme;
 
@@ -17,12 +17,9 @@ pub(super) fn show(
     // background slot now so the text paints above it.
     let background = ui.painter().add(egui::Shape::Noop);
     let border_slot = ui.painter().add(egui::Shape::Noop);
-    ui.painter().text(
-        egui::pos2(rect.left() + 10.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        "\u{e721}",
-        egui::FontId::proportional(14.0),
-        theme.text_faint,
+    crate::shell::widgets::centered_symbol(
+        ui.painter(), egui::pos2(rect.left() + 18.0, rect.center().y),
+        "\u{e721}", 16.0, theme.text_faint,
     );
     let edit_rect = egui::Rect::from_min_max(
         rect.min + vec2(44.0, 0.0),
@@ -44,17 +41,17 @@ pub(super) fn show(
             .margin(egui::Margin::ZERO)
             .hint_text(RichText::new(placeholder).color(theme.text_faint)),
     );
-    let cleared = clearable
-        && !query.is_empty()
-        && ui
-            .place(
-                egui::Rect::from_min_size(
-                    egui::pos2(rect.right() - 32.0, rect.top()),
-                    vec2(32.0, 32.0),
-                ),
-                Button::new("\u{e711}").frame(false),
-            )
-            .clicked();
+    let cleared = clearable && !query.is_empty() && {
+        let slot = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 16.0, rect.center().y), vec2(32.0, rect.height()),
+        );
+        let clear = ui.interact(slot, response.id.with("clear"), Sense::click());
+        crate::shell::widgets::centered_symbol(
+            ui.painter(), slot.center(), "\u{e711}", 14.0,
+            if clear.hovered() { theme.text } else { theme.text_muted },
+        );
+        clear.clicked()
+    };
     if cleared {
         query.clear();
         response.request_focus();

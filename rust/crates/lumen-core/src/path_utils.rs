@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::constants::base_dir;
+use crate::constants::{base_dir, resource_root};
 
 pub const LEGACY_APP_DIR_NAMES: [&str; 4] = ["lumen kvn", "lumenkvn", "lumen-kvn", "lumen_kvn"];
 
@@ -11,8 +11,11 @@ fn clean_path_value(value: &str) -> &str {
 }
 
 fn base_relative(path: &Path) -> Option<PathBuf> {
-    let base = base_dir();
-    path.strip_prefix(base).ok().map(|r| r.to_path_buf())
+    path.strip_prefix(resource_root())
+        .ok()
+        .filter(|relative| relative.starts_with("core") || relative.starts_with("assets"))
+        .or_else(|| path.strip_prefix(base_dir()).ok())
+        .map(Path::to_path_buf)
 }
 
 fn looks_like_default_location(path: &Path, default_path: &Path) -> bool {
@@ -117,6 +120,8 @@ pub fn resolve_configured_path(
     let path = Path::new(&normalized);
     let resolved = if path.is_absolute() {
         path.to_path_buf()
+    } else if path.starts_with("core") || path.starts_with("assets") {
+        resource_root().join(path)
     } else {
         base_dir().join(path)
     };
@@ -127,7 +132,8 @@ pub fn resolve_configured_path(
             && paths_equivalent(&resolved, default)
         {
             if let Some(relative) = base_relative(default) {
-                let candidate = base_dir().parent().unwrap_or(base_dir()).join(&relative);
+                let root = resource_root();
+                let candidate = root.parent().unwrap_or(root).join(&relative);
                 if candidate.is_file() {
                     return Some(candidate);
                 }

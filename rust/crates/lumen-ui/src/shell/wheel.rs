@@ -43,6 +43,11 @@ fn room_id() -> Id {
     Id::new("lumen-wheel-glide-room")
 }
 
+pub(crate) fn report_room(ctx: &Context, rect: Rect, back: f32, forward: f32) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| data.insert_temp(room_id(), (pass, rect, back, forward)));
+}
+
 impl WheelGlide {
     /// Take the room the scroll areas reported during the last pass.
     pub(crate) fn read_room(&mut self, ctx: &Context) {

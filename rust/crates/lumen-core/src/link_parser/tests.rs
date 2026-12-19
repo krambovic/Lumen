@@ -13,6 +13,22 @@ fn outbound_of(node: &super::Node) -> Value {
 }
 
 #[test]
+fn auto_with_shadowsocks_first_keeps_its_own_scheme_on_import_and_reload() {
+    let payload = json!({"outbounds":[
+        {"type":"urltest","tag":"pool","outbounds":["ss1"]},
+        {"type":"shadowsocks","tag":"ss1","server":"test.example","server_port":443,
+         "method":"aes-128-gcm","password":"example"}
+    ]});
+    let (nodes, errors) = parse_links_text(&payload.to_string(), false).unwrap();
+    assert!(errors.is_empty());
+    assert_eq!(nodes[0].scheme, "auto");
+    assert_ne!(nodes[1].scheme, "auto");
+    let mut old = nodes[0].to_dict();
+    old["scheme"] = json!("ss");
+    assert_eq!(super::Node::from_dict(&old).scheme, "auto");
+}
+
+#[test]
 fn vless_full_reality_link() {
     let link = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=somepublickey&sid=abcd&spx=%2F&type=tcp#My%20Node";
     let node = parse_single(link).expect("parse vless");

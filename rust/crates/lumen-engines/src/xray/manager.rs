@@ -11,20 +11,13 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
 use lumen_core::constants::{xray_config_file, xray_path_default};
 use lumen_core::core_log_limiter::CoreLogLimiter;
 use lumen_core::path_utils::resolve_configured_path;
 use lumen_core::pyjson;
-#[cfg(windows)]
-use lumen_platform::runtime_priority::CORE_RUN_PRIORITY_FLAG;
-#[cfg(windows)]
-use lumen_platform::subprocess::CREATE_NO_WINDOW;
 use lumen_platform::subprocess::{
-    RunError, decode_output, hidden_command, is_windows_shutting_down, run_merged, run_text_owned,
-    spawn_merged,
+    RunError, decode_output, hidden_command, is_windows_shutting_down, check_core, run_text_owned,
+    spawn_core_merged,
 };
 use parking_lot::{Condvar, Mutex};
 use ports::{PortRoles, ensure_available, missing_ports, port_ready, required_ports};
@@ -187,7 +180,7 @@ impl XrayManager {
             let path = file.into_temp_path();
             let mut command = xray_command(exe);
             command.args(["run", "-test", "-c"]).arg(&path);
-            run_merged(command, 20.0)
+            check_core(command, 20.0)
         })();
         match result {
             Ok(result) => (
@@ -347,11 +340,10 @@ impl XrayManager {
 
     fn launch(&self, exe: &Path) -> io::Result<Process> {
         *self.shared.state.lock() = State::default();
-        let mut command = xray_command(exe);
+        let worker = crate::grouped_core::xray(exe);
+        let mut command = xray_command_for(exe, worker.as_deref().unwrap_or(exe));
         command.args(["run", "-c"]).arg(&self.config_path);
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW | CORE_RUN_PRIORITY_FLAG);
-        let (child, output) = spawn_merged(command)?;
+        let (child, output) = spawn_core_merged(command)?;
         let process = Arc::new(Mutex::new(child));
         self.shared.state.lock().process = Some(process.clone());
 
@@ -563,9 +555,16 @@ fn write_config(file: &mut impl Write, config: &Value) -> io::Result<()> {
 }
 
 fn xray_command(exe: &Path) -> Command {
-    let mut command = hidden_command(exe);
+    xray_command_for(exe, exe)
+}
+
+fn xray_command_for(exe: &Path, image: &Path) -> Command {
+    let mut command = hidden_command(image);
     if let Some(dir) = exe.parent() {
         command.current_dir(dir);
+        if image != exe && std::env::var_os("XRAY_LOCATION_ASSET").is_none() {
+            command.env("XRAY_LOCATION_ASSET", dir);
+        }
     }
     if let Some(dir) = lumen_core::geodata_resources::active_user_geodata_dir() {
         command.env("XRAY_LOCATION_ASSET", dir);

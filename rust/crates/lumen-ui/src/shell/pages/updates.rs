@@ -5,7 +5,7 @@ mod release_notes;
 use std::sync::LazyLock;
 
 use egui::{
-    Align, Align2, Button, Color32, FontId, Layout, RichText, ScrollArea, Sense, Stroke, Ui, vec2,
+    Align, Align2, Color32, FontId, Layout, RichText, ScrollArea, Sense, Stroke, Ui, vec2,
 };
 use lumen_core::i18n::tr;
 use regex::Regex;
@@ -695,29 +695,12 @@ fn action_button(
     accent: bool,
     enabled: bool,
 ) -> bool {
-    let size = theme.font_normal as f32;
-    let color = if accent {
-        theme.accent_text
-    } else {
-        theme.text
-    };
-    let mut text = egui::text::LayoutJob::default();
-    text.append(
-        &format!("{icon}  "),
-        0.0,
-        egui::TextFormat::simple(FontId::proportional(size), color),
-    );
-    let font = if accent {
-        semibold(size)
-    } else {
-        FontId::proportional(size)
-    };
-    text.append(&label, 0.0, egui::TextFormat::simple(font, color));
-    let mut button = Button::new(text).min_size(vec2(0.0, theme.control_height as f32));
-    if accent {
-        button = button.fill(theme.accent).stroke(Stroke::NONE);
-    }
-    ui.add_enabled(enabled, button).clicked()
+    use crate::shell::widgets::{ButtonKind, FluentButton};
+    let kind = if accent { ButtonKind::Accent } else { ButtonKind::Ghost };
+    FluentButton::new(kind, icon, &label)
+        .enabled(enabled && ui.is_enabled())
+        .show(ui, theme)
+        .clicked()
 }
 
 fn text<'a>(payload: &'a Value, key: &str) -> &'a str {

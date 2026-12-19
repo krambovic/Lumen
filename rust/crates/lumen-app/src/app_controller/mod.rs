@@ -1820,7 +1820,7 @@ impl OperationsController for AppController {
     }
 
     fn routing(&self) -> RoutingSettings {
-        self.state.routing.clone()
+        self.runtime.effective_routing(&self.state.routing)
     }
 
     fn active_session(&self) -> Option<ActiveSessionView> {

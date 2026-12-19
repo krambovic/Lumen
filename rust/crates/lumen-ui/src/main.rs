@@ -7,10 +7,15 @@ use lumen_core::constants::APP_VERSION;
 /// Exercise the real window/renderer and a synthetic empty profile, without
 /// constructing AppBridge (which owns OS integration and background services).
 fn startup_probe() -> anyhow::Result<()> {
+    use lumen_ui::shell::{tray::TrayController, win_native};
+    use lumen_core::constants::APP_NAME;
+    let args: Vec<_> = std::env::args().collect();
+    let tray_mode = lumen_core::deeplinks::should_start_in_tray(&args, "");
     use lumen_ui::shell::theme::{self, Theme, ThemeInputs};
     use std::{cell::Cell, rc::Rc};
     struct Probe {
         first_frame: Option<u64>,
+        tray: Option<TrayController>,
         ready: Rc<Cell<bool>>,
         profile: lumen_core::models::AppState,
     }
@@ -20,9 +25,13 @@ fn startup_probe() -> anyhow::Result<()> {
             let ctx = root.ctx();
             let frame = ctx.cumulative_frame_nr();
             if frame > *self.first_frame.get_or_insert(frame) {
-                self.ready.set(true);
+                let hidden = self.tray.is_none() || win_native::main_window_visible(APP_NAME) == Some(false);
+                self.ready.set(hidden);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
+                if let Some(tray) = &mut self.tray {
+                    tray.start_hidden(ctx);
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
                 ctx.request_repaint();
             }
@@ -31,7 +40,9 @@ fn startup_probe() -> anyhow::Result<()> {
     let ready = Rc::new(Cell::new(false));
     let flag = ready.clone();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_visible(false).with_active(false),
+        viewport: egui::ViewportBuilder::default()
+            .with_title(if tray_mode { APP_NAME } else { "Lumen readiness" })
+            .with_visible(false).with_active(false),
         ..Default::default()
     };
     let result = eframe::run_native("Lumen readiness", options, Box::new(move |cc| {
@@ -42,10 +53,11 @@ fn startup_probe() -> anyhow::Result<()> {
         let profile = lumen_core::models::AppState::from_dict(&serde_json::json!({
             "schema_version": 1, "nodes": [], "subscriptions": [], "settings": {}
         }));
-        Ok(Box::new(Probe { first_frame: None, ready: flag, profile }))
+        let tray = if tray_mode { Some(TrayController::new().map_err(std::io::Error::other)?) } else { None };
+        Ok(Box::new(Probe { first_frame: None, ready: flag, profile, tray }))
     }));
     result.map_err(|err| anyhow::anyhow!("window/renderer initialization failed: {err:?}"))?;
-    anyhow::ensure!(ready.get(), "window closed before the second frame");
+    anyhow::ensure!(ready.get(), "startup did not present a second frame with the expected visibility");
     Ok(())
 }
 
@@ -65,6 +77,16 @@ fn write_probe(path: &Path, startup: bool, probe: impl FnOnce() -> anyhow::Resul
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(debug_assertions)]
+    if args.iter().any(|arg| arg == OsStr::new("--resource-paths")) {
+        use lumen_core::constants::{app_icon_path, singbox_path_default, xray_path_default};
+        use lumen_core::path_utils::resolve_configured_path;
+        for path in [xray_path_default(), singbox_path_default(), app_icon_path()] {
+            let resolved = resolve_configured_path("", Some(&path), true, true).unwrap_or(path);
+            println!("{}", resolved.display());
+        }
+        return;
+    }
     for flag in ["--version-file", "--startup-probe-file"] {
         if let Some(index) = args.iter().position(|arg| arg == OsStr::new(flag)) {
             let Some(path) = args.get(index + 1).map(Path::new) else {

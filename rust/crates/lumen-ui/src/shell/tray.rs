@@ -243,6 +243,15 @@ impl TrayController {
         Ok(controller)
     }
 
+    /// Arm the wake-up handler before hiding the first frame. Otherwise a
+    /// click during startup can arrive before the next visible UI pass.
+    pub fn start_hidden(&mut self, ctx: &egui::Context) {
+        self.attach_context(ctx);
+        #[cfg(windows)]
+        win_native::cloak_tray_startup(true);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
     /// Lets tray events wake the event loop while the window is hidden.
     pub fn attach_context(&mut self, ctx: &egui::Context) {
         let mut model = self.model.lock();

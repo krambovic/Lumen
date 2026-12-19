@@ -11,7 +11,7 @@ use std::path::Path;
 
 use egui::{
     Align, Color32, Context, FontId, Id, Layout, RichText,
-    ScrollArea, Sense, Stroke, TextEdit, TextFormat, Ui, text::LayoutJob, vec2,
+    ScrollArea, Sense, Stroke, TextEdit, Ui, vec2,
 };
 use lumen_core::{constants::APP_VERSION, i18n::tr, models::AppSettings};
 
@@ -366,22 +366,18 @@ impl SettingsPage {
                         fill.gamma_multiply(highlight),
                     );
                     // Painted directly so the click response keeps the hit.
-                    let galley = ui.painter().layout_job(tab_job(
-                        theme,
-                        glyph,
-                        &label,
-                        current,
-                        show_labels,
-                        font_size,
-                    ));
-                    ui.painter().galley(
-                        egui::pos2(
-                            rect.center().x - galley.size().x / 2.0,
-                            rect.center().y - galley.size().y / 2.0,
-                        ),
-                        galley,
-                        theme.text,
-                    );
+                    let glyph_color = if current { theme.accent } else { theme.text_muted };
+                    let icon_size = font_size + 2.0;
+                    let mut center = rect.center();
+                    if show_labels {
+                        let color = if current { theme.text } else { theme.text_muted };
+                        let font = if current { semibold(font_size) } else { FontId::proportional(font_size) };
+                        let galley = ui.painter().layout_no_wrap(label, font, color);
+                        center.x -= (galley.size().x + 8.0) / 2.0;
+                        let origin = center + vec2(icon_size / 2.0 + 8.0, -galley.size().y / 2.0);
+                        ui.painter().galley(origin, galley, color);
+                    }
+                    crate::shell::widgets::centered_symbol(ui.painter(), center, glyph, icon_size, glyph_color);
                     if current {
                         let underline_width = tab_width * 0.5;
                         let underline = egui::Rect::from_min_size(
@@ -1692,11 +1688,7 @@ fn network(ui: &mut Ui, theme: &Theme, bridge: &mut AppBridge, s: &AppSettings, 
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (index, hop) in hops.iter().enumerate() {
                         if index > 0 {
-                            ui.label(
-                                RichText::new("\u{e76c}")
-                                    .size(10.0)
-                                    .color(theme.text_faint),
-                            );
+                            crate::shell::widgets::symbol(ui, "\u{e76c}", 11.0, theme.text_faint);
                         }
                         let label = hop["label"].as_str().unwrap_or_default();
                         let main = hop["role"].as_str() == Some("main");
@@ -2240,18 +2232,9 @@ fn setting_row<R>(
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             if !glyph.is_empty() {
-                ui.allocate_ui_with_layout(
-                    vec2(22.0, height),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        // Keep the full 22 px glyph slot; egui shrinks it to the glyph.
-                        ui.set_min_width(22.0);
-                        ui.label(
-                            RichText::new(glyph)
-                                .size(16.0)
-                                .color(theme.text_muted),
-                        );
-                    },
+                let (slot, _) = ui.allocate_exact_size(vec2(22.0, height), Sense::hover());
+                crate::shell::widgets::centered_symbol(
+                    ui.painter(), slot.center(), glyph, 17.0 * theme.font_scale as f32, theme.text_muted,
                 );
             }
             ui.vertical(|ui| {
@@ -2307,25 +2290,6 @@ fn caption(ui: &mut Ui, theme: &Theme, text: &str) {
 
 fn text(text: &str, theme: &Theme) -> RichText {
     RichText::new(tr(text, &[])).size(theme.font_normal as f32)
-}
-
-fn tab_job(
-    theme: &Theme,
-    glyph: &str,
-    label: &str,
-    current: bool,
-    show_label: bool,
-    size: f32,
-) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let glyph_color = if current { theme.accent } else { theme.text_muted };
-    job.append(glyph, 0.0, TextFormat::simple(FontId::proportional(size), glyph_color));
-    if show_label {
-        let color = if current { theme.text } else { theme.text_muted };
-        let font = if current { semibold(size) } else { FontId::proportional(size) };
-        job.append(label, 8.0, TextFormat::simple(font, color));
-    }
-    job
 }
 
 /// `FluentCombo` bound to a key list; QML combos with an out-of-list value
@@ -2422,11 +2386,8 @@ fn spin(
             Color32::TRANSPARENT
         };
         ui.painter().rect_filled(button, radius, fill);
-        ui.painter().text(
-            button.center(),
-            egui::Align2::CENTER_CENTER,
-            glyph,
-            FontId::proportional(11.0),
+        crate::shell::widgets::centered_symbol(
+            ui.painter(), button.center(), glyph, 12.0,
             if enabled { theme.text_muted } else { theme.text_faint },
         );
         enabled && response.clicked()
@@ -2718,11 +2679,8 @@ fn info_icon(ui: &mut Ui, theme: &Theme, tip: &str) {
     if response.hovered() {
         ui.painter().rect_filled(rect, theme.radius_small as f32, theme.control_fill_hover);
     }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "\u{e946}",
-        FontId::proportional(14.0),
+    crate::shell::widgets::centered_symbol(
+        ui.painter(), rect.center(), "\u{e946}", 15.0 * theme.font_scale as f32,
         if response.hovered() { theme.text } else { theme.text_muted },
     );
     response.fluent_tip_after(tr(tip, &[]), 0.25);

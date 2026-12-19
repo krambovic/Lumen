@@ -1540,6 +1540,8 @@
   "Проверьте подключение, смените режим DNS или переподключите TUN. {details}": "Check the connection, change the DNS mode or reconnect TUN. {details}",
   "Драйвер перехвата трафика уже занят.": "The traffic interception driver is already in use.",
   "Закройте другой VPN/Zapret-клиент и повторите запуск. {details}": "Close the other VPN/Zapret client and start again. {details}",
+  "Файл кэша sing-box занят.": "The sing-box cache file is in use.",
+  "Закройте предыдущий экземпляр Lumen или sing-box и повторите подключение. {details}": "Close the previous Lumen or sing-box instance and reconnect. {details}",
   "Сетевое ядро неожиданно остановилось.": "The network core stopped unexpectedly.",
   "Откройте соседние ошибки в журнале; обычно причина указана строкой выше. {details}": "Open the nearby errors in the log; the cause is usually shown in the line above. {details}",
   "HTTP порт {port} уже занят {owner}. Измените HTTP порт в настройках или закройте конфликтующее приложение.": "HTTP port {port} is already used by {owner}. Change the HTTP port in settings or close the conflicting app.",
@@ -1753,5 +1755,5 @@
   "Профиль на месте": "Your profile carries over",
   "Серверы, подписки и настройки прежней версии открываются автоматически.": "Servers, subscriptions and settings from the previous version open automatically.",
   "Привычный интерфейс": "Familiar interface",
-  "Все экраны и функции перенесены без изменений.": "Every screen and feature carries over unchanged."
+  "Обновлены список серверов, меню в трее и уведомления.": "Updated the server list, tray menu and notifications."
 }

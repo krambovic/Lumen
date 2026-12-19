@@ -248,16 +248,7 @@ impl HistoryPage {
             .selected_text(
                 RichText::new(tr(PERIODS[self.period].1, &[])).size(theme.font_normal as f32),
             )
-            .width(180.0)
-            .icon(|ui, rect, visuals, _| {
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "\u{e70d}",
-                    FontId::proportional(12.0),
-                    visuals.text_color(),
-                );
-            });
+            .width(180.0);
         let height = theme.control_height as f32;
         let select_period = |ui: &mut Ui| {
             crate::shell::widgets::fading_combo(ui, |ui| period.show_ui(ui, |ui| {
@@ -303,10 +294,7 @@ fn toolbar_style(ui: &mut Ui, height: f32) {
 }
 
 fn toolbar_button(ui: &mut Ui, theme: &Theme, glyph: &str, caption: &str) -> bool {
-    ui.button(
-        RichText::new(format!("{glyph}  {}", tr(caption, &[]))).size(theme.font_normal as f32),
-    )
-    .clicked()
+    ui.add(super::fluent_button::button(theme, glyph, &tr(caption, &[]), false)).clicked()
 }
 
 fn rows<'a>(data: &'a Value, spec: &TableSpec) -> &'a [Value] {

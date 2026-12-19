@@ -100,12 +100,6 @@ fn connect_inner(controller: &mut impl ConnectionController, allow_during_reconn
             return false;
         }
     }
-    if preset_requires_regional_geodata(&controller.routing().preset_id)
-        && !controller.has_regional_geodata(&normalize_regional_preset(&settings.regional_preset))
-    {
-        controller.set_connection_status("error", "Файлы маршрутизации выбранного региона отсутствуют или повреждены. Обновите geoip/geosite и повторите подключение.", "error");
-        return false;
-    }
     let singbox_editor = controller.is_singbox_editor_mode();
     let xray_raw = controller.uses_xray_raw_config();
     let has_node = controller.selected_node().is_some();
@@ -163,6 +157,13 @@ fn connect_inner(controller: &mut impl ConnectionController, allow_during_reconn
         }
         controller.reset_tun_log_count();
     }
+    controller.runtime_mut().missing_regional_data = false;
+    let routing = controller.routing();
+    let regional = preset_requires_regional_geodata(&routing.preset_id);
+    let xray_lan = routing.preset_id == "global" && routing.bypass_lan && core == "xray";
+    let fallback = (regional || xray_lan)
+        && !controller.has_regional_geodata(&normalize_regional_preset(&settings.regional_preset));
+    controller.runtime_mut().missing_regional_data = fallback;
     let (session_node, label, suffix, capture) = if core == "singbox" {
         let result = if tun {
             singbox::start_tun(controller, node.as_ref(), &previous_core)
@@ -244,6 +245,11 @@ fn connect_inner(controller: &mut impl ConnectionController, allow_during_reconn
     controller.capture_active_session(session_node, capture);
     controller.save();
     controller.start_traffic_session(&label, &core);
+    if fallback {
+        let warning = "Файлы маршрутизации отсутствуют или повреждены. Временно включено «Всё через VPN». Обновите geoip/geosite.";
+        controller.log(warning);
+        controller.emit_status("warning", warning);
+    }
     true
 }
 
@@ -870,18 +876,33 @@ mod tests {
     }
 
     #[test]
-    fn regional_preset_requires_installed_geodata_before_start() {
+    fn missing_geodata_uses_global_only_until_the_next_connection() {
         let mut controller = Controller::new();
         controller.geodata = false;
-        assert!(!connect_selected(&mut controller, false));
+        assert!(connect_selected(&mut controller, false));
+        let saved = controller.routing();
+        let effective = controller.runtime.effective_routing(&saved);
+        assert_ne!(saved.preset_id, "global");
+        assert_eq!(effective.preset_id, "global");
+        assert_eq!(effective.tun_default_outbound, "proxy");
+        assert!(!effective.dns_geo_check);
+        let rules = effective.to_dict();
+        let xray = lumen_core::routing_runtime::build_xray_gui_routing_rules(&rules, &json!({}));
+        assert_eq!(xray.last().unwrap()["outboundTag"], "proxy");
+        let text = json!(xray).to_string();
+        assert!(!text.contains("geoip:") && !text.contains("geosite:"));
+        assert!(lumen_core::routing_runtime::build_singbox_gui_route_rules(&rules).1.is_empty());
+        assert!(lumen_core::routing_runtime::build_singbox_gui_dns_rules(&rules).1.is_empty());
         assert!(
             controller
                 .events
                 .iter()
                 .any(|event| event.contains("geoip/geosite"))
         );
-        assert!(!controller.xray);
         assert!(!controller.runtime.connecting);
+        controller.geodata = true;
+        assert!(connect_selected(&mut controller, false));
+        assert!(!controller.runtime.missing_regional_data);
     }
 
     #[test]

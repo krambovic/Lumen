@@ -15,7 +15,7 @@
 //!   acts on a click on its own row.
 
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Margin, Popup, Rect, Response, Sense, Shadow,
+    Color32, CornerRadius, FontId, Margin, Popup, Rect, Response, Sense, Shadow,
     Stroke, Ui, containers::menu::{MenuConfig, SubMenu}, pos2, vec2,
 };
 
@@ -189,12 +189,9 @@ pub(crate) fn submenu(
     let item = Item::new(glyph, title);
     let response = row(ui, theme, true, |ui, rect| {
         paint_content(ui, theme, rect, &item, icons, 28.0);
-        ui.painter().text(
-            pos2(rect.right() - 10.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            "\u{e76c}",
-            FontId::proportional(10.0),
-            theme.text_muted,
+        super::widgets::centered_symbol(
+            ui.painter(), pos2(rect.right() - 15.0, rect.center().y),
+            "\u{e76c}", 11.0, theme.text_muted,
         );
     });
     SubMenu::new()
@@ -252,11 +249,9 @@ fn paint_content(ui: &Ui, theme: &Theme, rect: Rect, item: &Item<'_>, icons: boo
         } else {
             theme.text_muted
         };
-        painter.text(
-            pos2(left + 8.0, rect.center().y),
-            Align2::CENTER_CENTER,
-            item.glyph,
-            FontId::proportional(14.0),
+        super::widgets::centered_symbol(
+            painter, pos2(left + 8.0, rect.center().y),
+            item.glyph, 15.0 * theme.font_scale as f32,
             color,
         );
     }

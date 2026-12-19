@@ -7,12 +7,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
 import build_qml as packaging
+from scripts.stage_lumen_cores import WORKERS
 
 RUST_DIR = packaging.REPO_ROOT / "rust"
 DIST_DIR = RUST_DIR / "dist"
@@ -78,7 +80,7 @@ END
 
 def build_executable(work: Path, version: str) -> Path:
     resources = _compile_resources(work, version)
-    env = {**os.environ, "LUMEN_BUILD_VERSION": version}
+    env = {**os.environ, "LUMEN_BUILD_VERSION": version, "LUMEN_PYTHON": sys.executable}
     packaging._run(
         ["cargo", "rustc", "--locked", "--release", "-p", "lumen-ui", "--bin", "Lumen",
          "--target-dir", str(RUST_DIR / "target"), "--", "-C", f"link-arg={resources}",
@@ -97,6 +99,13 @@ def stage_release(executable: Path, app_dir: Path) -> None:
     packaging._install_legacy_update_bridge(app_dir)
     packaging._copy_tree_merge(packaging.CORE_DIR, app_dir / "core")
     packaging._remove_legacy_files(app_dir / "core", packaging.LEGACY_CORE_FILES)
+    for name, _, dll in WORKERS:
+        worker = executable.parent / "lumen-cores" / name
+        if (worker / "Lumen.exe").is_file() and (worker / dll).is_file():
+            dest = app_dir / "core" / "lumen-cores" / name
+            dest.mkdir(parents=True, exist_ok=True)
+            for file in ("Lumen.exe", dll):
+                shutil.copy2(worker / file, dest / file)
     packaging._copy_tree_merge(packaging.ZAPRET_DIR, app_dir / "zapret")
     packaging._copy_tree_merge(packaging.DATA_TEMPLATES_DIR, app_dir / "data" / "templates")
     packaging._validate_droute_bundle(packaging.DROUTE_BUNDLE_DIR)

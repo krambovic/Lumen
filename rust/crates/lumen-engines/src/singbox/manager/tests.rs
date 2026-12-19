@@ -804,3 +804,20 @@ fn rotate_tun_interface_name_rewrites_the_failed_inbound() -> Result<()> {
     assert!(error.to_string().contains("Cannot find the failed TUN inbound"));
     Ok(())
 }
+
+#[test]
+fn detects_locked_cache_without_changing_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.db");
+    let config = serde_json::json!({"experimental":{"cache_file":{"enabled":true,"path":path}}});
+    assert!(!cache_in_use(&config));
+    assert!(!path.exists());
+    std::fs::write(&path, b"existing").unwrap();
+    let owner = std::fs::File::options().read(true).write(true).open(&path).unwrap();
+    #[cfg(not(windows))]
+    owner.lock().unwrap();
+    assert!(cache_in_use(&config));
+    drop(owner);
+    assert!(!cache_in_use(&config));
+    assert_eq!(std::fs::read(path).unwrap(), b"existing");
+}

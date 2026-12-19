@@ -1,8 +1,52 @@
 ## Desktop v3.0.0
 
-* Rebuilt the Windows client in Rust with an egui interface, including the dashboard, server editor, routing, logs, settings and onboarding.
-* Kept the Xray and sing-box extended engines and support for existing Windows profiles, including DPAPI and passphrase-protected profiles.
-* Added compatibility checks that compare Rust and Python link parsing, runtime configurations and server editor output.
+Lumen for Windows has been rebuilt in Rust. The installer and portable edition both open existing 2.1.4 profiles, including profiles protected by Windows DPAPI or a passphrase. You can keep your servers, subscriptions and settings without importing them again.
+
+### Windows client and profiles
+
+* Rebuilt the dashboard, server manager, routing, configuration editors, traffic history, logs, settings and onboarding in egui. The packaged client runs without Python or Qt. Xray and sing-box Extended remain the network engines.
+* Made profile saves recoverable after an interrupted write. Lumen checks protected snapshots before rotating backups and activates an imported profile only after it has been saved successfully.
+* Profile restores now validate the backup and preserve DNS settings, custom configurations and templates. Backup export uses the latest saved state and lets you choose how to protect it.
+* Added checks for files copied during profile migration. Damaged history files are kept aside for recovery.
+
+### Connections and routing
+
+* **If regional routing files are missing or damaged, Lumen warns you and sends all traffic through the VPN for that connection.** Your saved routing preset stays in place. Restore the files and reconnect to use it again.
+* Both engines use installed regional rules. The China preset includes offline routing data.
+* Fixed sing-box startup for VLESS servers using `xtls-rprx-vision-udp443`. Lumen translates the flow for sing-box and connection tests without rewriting the saved server. Updated REALITY compatibility.
+* Restored system proxy and Firefox settings handling for sing-box connections. Improved recovery when another app changes the proxy or only part of the browser settings can be restored.
+* Lumen remembers the TUN preference across launches. Connection checks, automatic server switching and live selector changes now run in the Rust client.
+* Windows closes managed network engines when Lumen exits, including after an unexpected shutdown. Lumen and the primary engines run at high priority. Compatible bundled engines use the Lumen Task Manager group with separate sing-box and Xray descriptions.
+* Added a specific message when another sing-box instance holds the cache file, so a startup timeout is easier to diagnose.
+
+### Subscriptions and servers
+
+* Fixed direct subscription imports and refreshes with TUN on or off. Lumen checks the active route before requesting a physical gateway and resumes scheduled refreshes after profile load or an interval change.
+* Refreshes preserve usage and expiry information even when the provider reports an unchanged server list. Changing import filters triggers a fresh evaluation of the subscription.
+* Automatic selector configurations stay marked as Auto after import and reload, including when Shadowsocks is the first outbound.
+* Deleting a group or subscription returns you to the previous available group or selects another remaining one. Expired subscriptions can be removed directly from the server list.
+* Restored Ctrl+C and Ctrl+V on the Servers page, including multi-line imports. Text fields keep their own clipboard shortcuts. Fixed drag selection, the server inspector and configuration drops into elevated windows.
+
+### Measurements and traffic
+
+* Ping and speed checks use live tunnel state during connection changes. Direct tests avoid measuring a node through the active VPN and reject synthetic addresses when a direct route cannot be established.
+* Fixed speed tests getting stuck at 20 percent. Preserved HTTP latency and AmneziaWG 3.x probe support.
+* Session totals now include Xray TUN traffic. The sing-box collector reads chunked responses and counts new connections from their first byte. Bundled worker traffic is tracked separately from the interface.
+
+### Updates and reliability
+
+* Portable updates verify downloaded components, stage replacements and support rollback. Updates preserve independently maintained engines and handle short Windows temporary paths.
+* Combined engine update controls and corrected release channels. Fixed a pause on the first visit to Updates.
+* Reduced repeated work during startup, connection changes and server list rendering. Reduced memory used by fonts, translations and onboarding graphics.
+* Fixed startup in the system tray, window restoration and delays when exiting from the tray. Clicking the tray notification opens Lumen.
+* Improved diagnostic exports, preserved prerelease version numbers in reports and reduced repetitive engine logs. Rejected edits stay available in both JSON editors for correction.
+
+### Interface and smaller fixes
+
+* Restored horizontal scrolling on the dashboard server list. Improved mouse-wheel scrolling, dropdowns, drag selection and popup positioning.
+* Updated filled Fluent icons, button alignment, emoji and flag placement. Added padding to application and address rows and made the New Group button span the list.
+* Refined notifications, tray menus, dialogs, tooltips, text rendering, window transitions and the Windows 11 Mica background.
+* Added automated comparisons with the previous Windows client for link parsing, server editing and generated configurations. Local Cargo builds now find the Windows engines and assets automatically.
 
 Full Changelog: https://github.com/krambovic/Lumen/compare/v2.1.4...v3.0.0
 

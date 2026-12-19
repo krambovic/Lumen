@@ -36,12 +36,6 @@ use lumen_core::probe_capabilities::{node_protocol, probe_backend};
 use lumen_core::pyjson;
 use lumen_core::secret_scrubber::scrub_text_depth;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt as _;
-
-#[cfg(windows)]
-use lumen_platform::subprocess::CREATE_NO_WINDOW;
-
 use crate::native_test_config::{build_native_test_config, py_str_or};
 use crate::singbox::runtime_planner::is_falsy_json;
 
@@ -602,9 +596,8 @@ impl SpeedTestWorker {
         let mut command = Command::new(executable);
         command.arg("run").arg("-c").arg(&path);
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
-        let child = command.spawn().map_err(|e| e.to_string())?;
+        let child = lumen_platform::subprocess::spawn_owned_core(&mut command, false)
+            .map_err(|e| e.to_string())?;
         let handle = Arc::new(Mutex::new(child));
         self.register_process(&handle);
         *proc = Some(handle.clone());
@@ -646,7 +639,10 @@ impl SpeedTestWorker {
             return Ok(());
         }
         let ip = bypass.direct_ip(&host);
-        if ip.is_empty() || ip == host {
+        if ip.is_empty() {
+            bail!("No direct route for Xray probe");
+        }
+        if ip == host {
             return Ok(());
         }
         if let Some(stream) = outbound
@@ -1469,7 +1465,10 @@ impl SpeedTestWorker {
                 let host = py_str_or(item.get("server"));
                 if !host.is_empty() {
                     let ip = bypass.direct_ip(&host);
-                    if !ip.is_empty() && ip != host {
+                    if ip.is_empty() {
+                        bail!("No direct route for sing-box probe");
+                    }
+                    if ip != host {
                         if let Some(tls) = item.get_mut("tls").filter(|tls| tls.is_object()) {
                             if truthy(tls.get("enabled")) {
                                 let tls_object = tls.as_object_mut().expect("tls object");
@@ -1528,16 +1527,17 @@ impl SpeedTestWorker {
                         continue;
                     }
                     let ip = bypass.direct_ip(&peer_host);
-                    if !ip.is_empty() {
-                        let key = if peer.get("address").is_some() {
-                            "address"
-                        } else {
-                            "server"
-                        };
-                        peer.as_object_mut()
-                            .expect("peer object")
-                            .insert(key.into(), Value::String(ip));
+                    if ip.is_empty() {
+                        bail!("No direct route for peer probe");
                     }
+                    let key = if peer.get("address").is_some() {
+                        "address"
+                    } else {
+                        "server"
+                    };
+                    peer.as_object_mut()
+                        .expect("peer object")
+                        .insert(key.into(), Value::String(ip));
                 }
             }
         }

@@ -1,5 +1,5 @@
 use egui::{
-    Align2, Color32, ColorImage, CornerRadius, FontId, Id, Rect, Sense, Stroke, StrokeKind,
+    Color32, ColorImage, CornerRadius, FontId, Id, Rect, Sense, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Ui, Vec2, load::SizeHint, pos2,
 };
 use lumen_core::country_flags::{draw_flag, get_flag_emoji};
@@ -18,6 +18,48 @@ pub(crate) enum FlagBorder {
     Over { radius: u8 },
     /// No border (the onboarding country cards draw their own hairline).
     None,
+}
+
+/// Give a leading emoji the same slot as a country flag. Never split
+/// variation selectors, skin tones or a joined emoji across text runs.
+pub(crate) fn split_symbol<'a>(country: &str, name: &'a str) -> (&'a str, &'a str) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let trimmed = name.trim_start();
+    if country.is_empty()
+        && let Some(first) = trimmed.graphemes(true).next()
+        && first.starts_with(|c: char| matches!(c as u32, 0x1f000..=0x1faff | 0x2600..=0x27bf))
+    {
+        let rest = trimmed[first.len()..].trim_start();
+        if !rest.is_empty() {
+            return (first, rest);
+        }
+    }
+    ("", name)
+}
+
+pub(crate) fn show_symbol(ui: &mut Ui, emoji: &str, size: Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    paint_symbol(ui, rect, emoji);
+}
+
+fn paint_symbol(ui: &Ui, rect: Rect, emoji: &str) {
+    let painter = ui.painter_at(rect);
+    let color = ui.visuals().text_color();
+    let size = rect.height();
+    let layout = painter.layout_no_wrap(emoji.to_owned(), FontId::proportional(size), color);
+    let ink = layout.mesh_bounds;
+    if ink.is_finite() && ink.is_positive() {
+        let scale = (rect.width() / ink.width()).min(rect.height() / ink.height()).min(1.0);
+        crate::shell::widgets::centered_symbol(&painter, rect.center(), emoji, size * scale, color);
+    }
+}
+
+#[test]
+fn symbols_use_whole_graphemes_and_keep_the_server_label() {
+    assert_eq!(split_symbol("", "🏳️‍🌈 Pool"), ("🏳️‍🌈", "Pool"));
+    assert_eq!(split_symbol("", "🔀 AUTO"), ("🔀", "AUTO"));
+    assert_eq!(split_symbol("US", "🔀 AUTO"), ("", "🔀 AUTO"));
+    assert_eq!(split_symbol("", "One"), ("", "One"));
 }
 
 /// QML `DashboardFlag`/`RowFlag`: the sprite is rasterized at the box's
@@ -77,13 +119,8 @@ fn paint(ui: &Ui, rect: Rect, country: &str, border: FlagBorder) {
             if emoji.is_empty() {
                 return;
             }
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                emoji,
-                FontId::proportional((rect.height() * 0.9).round()),
-                ui.visuals().text_color(),
-            );
+            paint_symbol(ui, rect, &emoji);
+            return;
         }
     }
     let radius = match border {

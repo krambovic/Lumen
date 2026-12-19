@@ -1,6 +1,6 @@
 //! Global constants matching `windows/xray_fluent/constants.py`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const APP_NAME: &str = "Lumen";
@@ -155,40 +155,83 @@ pub fn singbox_config_file() -> PathBuf {
     runtime_dir().join("singbox_config.json")
 }
 
-/// Default xray core path; dev checkout keeps cores at repo `core/`.
+/// Only resource paths follow the source checkout. Keep profile and updater
+/// paths rooted at the actual executable, even when running under Cargo.
+fn checkout_resources(bin: &Path) -> Option<PathBuf> {
+    if !matches!(bin.file_name()?.to_str()?, "debug" | "release") {
+        return None;
+    }
+    // Both target/debug and target/<target-triple>/debug are supported.
+    let target = bin.ancestors().skip(1).take(2).find(|p| p.ends_with("target"))?;
+    let workspace = target.parent()?;
+    if !workspace.ends_with("rust") || !workspace.join("crates/lumen-ui/Cargo.toml").is_file() {
+        return None;
+    }
+    let windows = workspace.parent()?.join("windows");
+    windows.is_dir().then_some(windows)
+}
+
+pub(crate) fn resource_root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| checkout_resources(base_dir()).unwrap_or_else(|| base_dir().clone()))
+}
+
+/// Cargo stages the labelled workers alongside the build profile.
+/// Installed packages ship them inside the bundled core directory.
+pub fn grouped_cores_dir() -> PathBuf {
+    if resource_root() == base_dir() {
+        resource_root().join("core/lumen-cores")
+    } else {
+        let profile = base_dir().file_name().unwrap();
+        resource_root().parent().unwrap().join("rust/target").join(profile).join("lumen-cores")
+    }
+}
+
+/// Default Xray core path.
 pub fn xray_path_default() -> PathBuf {
-    let candidate = base_dir().join("core").join("xray.exe");
+    let candidate = resource_root().join("core").join("xray.exe");
     if candidate.exists() {
         return candidate;
     }
-    base_dir()
+    resource_root()
         .parent()
         .map(|p| p.join("core").join("xray.exe"))
         .unwrap_or(candidate)
 }
 
 pub fn singbox_path_default() -> PathBuf {
-    let candidate = base_dir()
+    let candidate = resource_root()
         .join("core")
         .join("sing-box-extended")
         .join("sing-box.exe");
     if candidate.exists() {
         return candidate;
     }
-    base_dir()
+    resource_root()
         .parent()
         .map(|p| p.join("core").join("sing-box-extended").join("sing-box.exe"))
         .unwrap_or(candidate)
 }
 
 pub fn assets_dir() -> PathBuf {
-    let candidate = base_dir().join("assets");
-    if candidate.exists() {
-        return candidate;
-    }
-    base_dir().join("assets")
+    resource_root().join("assets")
 }
 
 pub fn app_icon_path() -> PathBuf {
     assets_dir().join("Lumen.ico")
+}
+
+#[test]
+fn cargo_resources_require_a_lumen_checkout() {
+    let repo = tempfile::tempdir().unwrap();
+    let windows = repo.path().join("windows");
+    let rust = repo.path().join("rust");
+    std::fs::create_dir(&windows).unwrap();
+    assert_eq!(checkout_resources(&rust.join("target/debug")), None);
+    std::fs::create_dir_all(rust.join("crates/lumen-ui")).unwrap();
+    std::fs::write(rust.join("crates/lumen-ui/Cargo.toml"), "").unwrap();
+    for path in ["target/debug", "target/release", "target/x86_64-pc-windows-msvc/debug"] {
+        assert_eq!(checkout_resources(&rust.join(path)), Some(windows.clone()));
+    }
+    assert_eq!(checkout_resources(&rust.join("dist/Lumen")), None);
 }

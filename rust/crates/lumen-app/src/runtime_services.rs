@@ -16,8 +16,35 @@ use crate::live_metrics_worker::{
     LiveMetricsOptions, LiveMetricsSample, LiveMetricsWorker, MetricsMode, MetricsProfile,
 };
 
+use lumen_core::models::RoutingSettings;
+use lumen_core::routing_presets::{ROUTING_PRESET_GLOBAL, build_routing_preset, preset_requires_regional_geodata};
+
+impl ConnectionRuntime {
+    pub(crate) fn effective_routing(&self, saved: &RoutingSettings) -> RoutingSettings {
+        if !self.missing_regional_data
+            || !(preset_requires_regional_geodata(&saved.preset_id) || saved.preset_id == ROUTING_PRESET_GLOBAL)
+        {
+            return saved.clone();
+        }
+        let mut global = build_routing_preset(saved, ROUTING_PRESET_GLOBAL);
+        // Xray implements LAN bypass with geoip:private and geosite:private.
+        // A global preset alone would still make it open the missing files.
+        global.bypass_lan = false;
+        global.dns_geo_check = false;
+        for rules in [&mut global.direct_domains, &mut global.proxy_domains, &mut global.block_domains] {
+            rules.retain(|entry| {
+                let key = entry.trim().to_ascii_lowercase();
+                !key.starts_with("geoip:") && !key.starts_with("geosite:")
+            });
+        }
+        global
+    }
+}
+
 #[derive(Default)]
 pub struct ConnectionRuntime {
+    /// Only for the current connection. Never change the saved preset.
+    pub missing_regional_data: bool,
     pub connecting: bool,
     pub disconnecting: bool,
     pub reconnecting: bool,

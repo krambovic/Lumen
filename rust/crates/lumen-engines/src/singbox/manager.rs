@@ -22,9 +22,6 @@ use std::thread::{self, JoinHandle, ThreadId};
 type ReaderHandle = JoinHandle<()>;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
 use lumen_core::constants::{
     base_dir, data_dir, runtime_dir, singbox_config_file, singbox_path_default, PROXY_HOST,
     SINGBOX_CLASH_API_PORT, SINGBOX_LEGACY_TUN_INTERFACE_NAMES, SINGBOX_TUN_INTERFACE_NAME,
@@ -33,13 +30,9 @@ use lumen_core::core_log_limiter::CoreLogLimiter;
 use lumen_core::log_utils::is_routine_core_log;
 use lumen_core::path_utils::resolve_configured_path;
 use lumen_core::pyjson;
-#[cfg(windows)]
-use lumen_platform::runtime_priority::CORE_RUN_PRIORITY_FLAG;
-#[cfg(windows)]
-use lumen_platform::subprocess::CREATE_NO_WINDOW;
 use lumen_platform::subprocess::{
-    decode_output, hidden_command, is_windows_shutting_down, run_merged, run_text_owned,
-    spawn_merged, CompletedProcess, RunError,
+    decode_output, hidden_command, is_windows_shutting_down, check_core, run_text_owned,
+    spawn_core_merged, CompletedProcess, RunError,
 };
 use parking_lot::Mutex;
 use rand::RngCore;
@@ -191,6 +184,7 @@ fn decode_utf16(data: &[u8], big_endian: bool) -> anyhow::Result<String> {
 /// Return the exact config that validation and startup must both use.
 pub fn normalized_runtime_config(config: &Value) -> anyhow::Result<Value> {
     let mut normalized = config.clone();
+    crate::singbox::config_builder::normalize_vless_vision(&mut normalized);
     normalize_shadowsocks_methods(&mut normalized)?;
     Ok(normalized)
 }
@@ -545,12 +539,12 @@ impl SingBoxManager {
                 .arg("-D")
                 .arg(core_dir)
                 .current_dir(core_dir);
-            run_merged(command, 20.0)
+            check_core(command, 20.0)
         })();
         match result {
             Ok(result) => (
                 result.returncode == 0,
-                result.output_text().trim().to_owned(),
+                lumen_core::secret_scrubber::scrub_text_depth(result.output_text().trim(), 0),
             ),
             Err(RunError::Timeout { .. }) => (
                 false,
@@ -815,6 +809,13 @@ impl SingBoxManager {
             if was_running {
                 self.shared.emit(SingboxEvent::StateChanged(false));
             }
+        }
+
+        if cache_in_use(&config) {
+            self.shared.emit(SingboxEvent::Error(
+                "sing-box cache is locked by another process. Close the previous Lumen or sing-box instance and reconnect.".into(),
+            ));
+            return false;
         }
 
         if let Err(error) = fs::create_dir_all(runtime_dir()) {
@@ -1255,16 +1256,15 @@ impl SingBoxManager {
     // ── launch and output reader ────────────────────────────────────────────
 
     fn launch(&self, exe: &Path, core_dir: &Path) -> std::io::Result<Process> {
-        let mut command = hidden_command(exe);
+        let worker = crate::grouped_core::singbox(exe);
+        let mut command = hidden_command(worker.as_deref().unwrap_or(exe));
         command
             .args(["run", "-c"])
             .arg(&self.config_path)
             .arg("-D")
             .arg(core_dir);
         command.current_dir(core_dir);
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW | CORE_RUN_PRIORITY_FLAG);
-        let (child, output) = spawn_merged(command)?;
+        let (child, output) = spawn_core_merged(command)?;
         let process = Arc::new(Mutex::new(child));
         self.shared.state.lock().process = Some(process.clone());
 
@@ -1903,6 +1903,39 @@ fn bounded_runtime_activity_at(shared: &Shared, line: &str, now: f64) {
         )));
     }
     shared.emit(SingboxEvent::Log(line.to_owned()));
+}
+
+// Probe only an existing, explicitly enabled database. Never delete the
+// cache or terminate a process based on its executable name.
+fn cache_in_use(config: &Value) -> bool {
+    let cache = &config["experimental"]["cache_file"];
+    let Some(path) = cache["path"].as_str().map(Path::new) else { return false };
+    if cache["enabled"] != true || !path.is_absolute() {
+        return false;
+    }
+    // A running sing-box holds the database open for writing, but its
+    // byte-range lock does not necessarily overlap std::fs::File::try_lock.
+    // Allow other readers and only report persistent sharing violations.
+    for attempt in 0..=5 {
+        #[cfg(windows)]
+        let busy = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+            use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
+                .open(path).is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32))
+        };
+        #[cfg(not(windows))]
+        let busy = fs::OpenOptions::new().read(true).write(true).open(path)
+            .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        if !busy {
+            return false;
+        }
+        if attempt < 5 {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    true
 }
 
 fn unexpected_exit_message(shared: &Shared, exit_code: Option<i32>, startup: bool) -> String {

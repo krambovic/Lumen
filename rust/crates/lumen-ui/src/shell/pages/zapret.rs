@@ -133,7 +133,7 @@ impl ZapretPage {
                         .inner_margin(egui::Margin::symmetric(11, 5)).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("\u{e7ba}").size(14.0).color(theme.warning));
+                                crate::shell::widgets::symbol(ui, "\u{e7ba}", 14.0, theme.warning);
                                 ui.label(RichText::new(tr("Lumen запущен без прав администратора — Zapret не сможет запуститься.", &[])).size(theme.font_small as f32));
                             });
                         });
@@ -236,9 +236,7 @@ impl ZapretPage {
                             Layout::top_down(Align::Center),
                             |ui| {
                                 ui.add_space((list_height * 0.5 - 42.0).max(0.0));
-                                ui.label(
-                                    RichText::new("\u{e945}").size(28.0).color(theme.text_faint),
-                                );
+                                crate::shell::widgets::symbol(ui, "\u{e945}", 28.0, theme.text_faint);
                                 if self.presets.is_empty() {
                                     hint(ui, theme, "Нет пресетов Zapret");
                                     hint(
@@ -415,9 +413,9 @@ impl ZapretPage {
         card(ui, theme, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("\u{e71b}").size(16.0).color(theme.text_muted));
+                crate::shell::widgets::symbol(ui, "\u{e71b}", 16.0, theme.text_muted);
                 ui.label(RichText::new(tr("Запуск вместе с сервером", &[])).font(semibold(theme.font_strong as f32)));
-                ui.label(RichText::new("\u{e946}").color(theme.text_faint)).fluent_tip(tr("Стратегия или пресет работают только для IP и порта сервера, пока вы к нему подключены. Смена во время подключения переподключает сервер.", &[]));
+                crate::shell::widgets::symbol(ui, "\u{e946}", 15.0, theme.text_faint).fluent_tip(tr("Стратегия или пресет работают только для IP и порта сервера, пока вы к нему подключены. Смена во время подключения переподключает сервер.", &[]));
             });
             if !bindings.is_empty() {
                 ScrollArea::vertical()
@@ -440,7 +438,7 @@ impl ZapretPage {
                                 } else {
                                     "\u{e968}"
                                 };
-                                ui.label(RichText::new(glyph).color(color));
+                                crate::shell::widgets::symbol(ui, glyph, 15.0, color);
                                 ui.label(RichText::new(&row.name).color(if row.missing_node {
                                     theme.text_muted
                                 } else {

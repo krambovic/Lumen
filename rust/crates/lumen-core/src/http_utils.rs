@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use lumen_platform::network_route_context::get_windows_default_route_context;
 use lumen_platform::route_leases::{acquire_route, release_route};
 use lumen_platform::run_text_owned;
+use lumen_platform::windows_network::{
+    WindowsAdapterSnapshot, query_adapter_snapshots, select_windows_route_context,
+};
 use url::{Position, Url};
 
 use crate::constants::APP_VERSION;
@@ -153,15 +156,8 @@ impl WindowsDirectRoute {
     /// `__enter__`: discover the physical route; fail closed when TUN is
     /// active but no physical interface can be used.
     pub fn open() -> Result<Self, DirectNetworkUnavailable> {
-        let mut route = Self {
-            bypass_required: false,
-            interface_index: 0,
-            gateway: String::new(),
-            dns_servers: Vec::new(),
-            state: Mutex::new(RouteState::default()),
-        };
         if !cfg!(windows) {
-            return Ok(route);
+            return Ok(Self::plain());
         }
         let context = get_windows_default_route_context(false)
             .or_else(|| get_windows_default_route_context(true))
@@ -170,19 +166,67 @@ impl WindowsDirectRoute {
                     "Не удалось определить физический интернет-интерфейс для прямой загрузки".into(),
                 )
             })?;
-        route.bypass_required = context.tun_active;
-        if !route.bypass_required {
-            return Ok(route);
+        if !context.tun_active {
+            return Ok(Self::plain());
         }
-        if !context.is_physical || context.interface_index == 0 || !is_ipv4(&context.next_hop) {
+        Self::physical(
+            context.is_physical,
+            context.interface_index,
+            context.next_hop,
+            context.dns_servers,
+        )
+    }
+
+    fn plain() -> Self {
+        Self {
+            bypass_required: false,
+            interface_index: 0,
+            gateway: String::new(),
+            dns_servers: Vec::new(),
+            state: Mutex::new(RouteState::default()),
+        }
+    }
+
+    // A subscription can be refreshed immediately after connecting or disconnecting.
+    // Use one live snapshot for both TUN detection and gateway selection.
+    fn subscription_route(
+        adapters: &[WindowsAdapterSnapshot],
+    ) -> Result<Self, DirectNetworkUnavailable> {
+        if adapters.iter().any(|a| a.is_up)
+            && !adapters.iter().any(|a| a.is_up && a.looks_like_tun())
+        {
+            return Ok(Self::plain());
+        }
+        let context = select_windows_route_context(adapters).ok_or_else(|| {
+            DirectNetworkUnavailable(
+                "Не удалось определить физический интернет-интерфейс для прямой загрузки".into(),
+            )
+        })?;
+        Self::physical(
+            true,
+            context.interface_index,
+            context.next_hop,
+            context.dns_servers,
+        )
+    }
+
+    fn physical(
+        is_physical: bool,
+        index: u32,
+        gateway: String,
+        servers: Vec<String>,
+    ) -> Result<Self, DirectNetworkUnavailable> {
+        if !is_physical || index == 0 || !is_ipv4(&gateway) {
             return Err(DirectNetworkUnavailable(
                 "Не удалось обойти TUN: физический интернет-интерфейс недоступен".into(),
             ));
         }
-        route.interface_index = context.interface_index;
-        route.gateway = context.next_hop;
+        let mut route = Self::plain();
+        route.bypass_required = true;
+        route.interface_index = index;
+        route.gateway = gateway;
         let mut dns = Vec::new();
-        for item in context.dns_servers {
+        for item in servers {
             if is_ipv4(&item) && !dns.contains(&item) {
                 dns.push(item);
             }
@@ -356,12 +400,31 @@ pub fn direct_client(timeout: f64) -> Result<(reqwest::Client, Arc<WindowsDirect
 }
 
 fn build_direct_client(timeout: f64, idle_timeout: bool) -> Result<(reqwest::Client, Arc<WindowsDirectRoute>), DirectNetworkUnavailable> {
-    let route = Arc::new(WindowsDirectRoute::open()?);
-    let client = http_builder(timeout, idle_timeout)
-        .no_proxy()
-        .dns_resolver(Arc::new(DirectResolver(route.clone())))
-        .build()
-        .map_err(|e| DirectNetworkUnavailable(e.to_string()))?;
+    direct_client_for_route(timeout, idle_timeout, WindowsDirectRoute::open()?)
+}
+
+pub(crate) fn subscription_direct_client(
+    timeout: f64,
+) -> Result<(reqwest::Client, Arc<WindowsDirectRoute>), DirectNetworkUnavailable> {
+    let route = if cfg!(windows) {
+        WindowsDirectRoute::subscription_route(&query_adapter_snapshots())?
+    } else {
+        WindowsDirectRoute::plain()
+    };
+    direct_client_for_route(timeout, false, route)
+}
+
+fn direct_client_for_route(
+    timeout: f64,
+    idle_timeout: bool,
+    route: WindowsDirectRoute,
+) -> Result<(reqwest::Client, Arc<WindowsDirectRoute>), DirectNetworkUnavailable> {
+    let route = Arc::new(route);
+    let mut builder = http_builder(timeout, idle_timeout).no_proxy();
+    if route.bypass_required() {
+        builder = builder.dns_resolver(Arc::new(DirectResolver(route.clone())));
+    }
+    let client = builder.build().map_err(|e| DirectNetworkUnavailable(e.to_string()))?;
     Ok((client, route))
 }
 
@@ -652,6 +715,20 @@ impl WarmHttpProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscriptions_need_a_physical_gateway_only_with_live_tun() {
+        let mut adapters = [
+            WindowsAdapterSnapshot { alias: "Ethernet".into(), is_up: true, interface_index: 1, ..Default::default() },
+            WindowsAdapterSnapshot { alias: "Lumen".into(), interface_index: 2, ..Default::default() },
+        ];
+        assert!(!WindowsDirectRoute::subscription_route(&adapters).unwrap().bypass_required());
+        adapters[1].is_up = true;
+        assert!(WindowsDirectRoute::subscription_route(&adapters).is_err());
+        adapters[0].gateway = "192.0.2.1".into();
+        assert!(WindowsDirectRoute::subscription_route(&adapters).unwrap().bypass_required());
+        assert!(WindowsDirectRoute::subscription_route(&[]).is_err());
+    }
 
     #[test]
     fn dns_packet_roundtrip() {

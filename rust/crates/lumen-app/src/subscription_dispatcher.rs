@@ -617,6 +617,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_import_manual_refresh_and_automatic_refilter() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/feed", listener.local_addr().unwrap());
+        let mut state = local_state();
+        state.settings.subscription_use_proxy_tun = false;
+        let context = SubscriptionDispatchContext {
+            effective_proxy_url: Some("http://127.0.0.1:1"),
+            ..LOADED
+        };
+        let mut dispatcher = SubscriptionDispatcher::default();
+        let mut events = Vec::new();
+        let body = format!("{LINK}#first\n{}#second", LINK.replace("node.example", "other.example"));
+        for step in 0..3 {
+            if step == 2 {
+                state.settings.subscription_include_regex = "second".into();
+                assert!(dispatcher.refresh_automatically(&state, context, Utc::now()));
+            } else {
+                let action = if step == 0 {
+                    SubscriptionRequest::Import { url: url.clone(), name: "Test".into() }
+                } else {
+                    SubscriptionRequest::Update(url.clone())
+                };
+                assert!(dispatcher.dispatch(&state, context, action, |e| events.push(e)));
+            }
+            let (mut stream, headers) = request(&listener).await;
+            assert!(headers.starts_with("GET /feed "));
+            assert_eq!(headers.to_lowercase().contains("if-none-match: \"v1\""), step == 1);
+            let reply = if step == 1 {
+                "HTTP/1.1 304 Not Modified\r\nSubscription-Userinfo: download=42; expire=1900000000\r\nConnection: close\r\n\r\n".to_owned()
+            } else {
+                format!("HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+            };
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            drop(stream);
+            apply_next(&mut dispatcher, &mut state, &mut events).await;
+            apply_next(&mut dispatcher, &mut state, &mut events).await;
+            assert_eq!(state.subscriptions.len(), 1);
+            assert_eq!(state.nodes.len(), if step == 2 { 1 } else { 2 });
+            assert_eq!(state.subscriptions[0]["last_status"], if step == 1 { 304 } else { 200 });
+        }
+        assert_eq!(state.nodes[0].name, "second");
+        assert_eq!(state.subscriptions[0]["userinfo"]["download"], 42);
+        assert_eq!(state.subscriptions[0]["userinfo"]["expire"], 1900000000);
+
+        // Switch to a local HTTP proxy without TUN. A failed batch must keep the snapshot.
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let proxied = SubscriptionDispatchContext {
+            effective_proxy_url: Some(&proxy_url),
+            ..LOADED
+        };
+        state.settings.subscription_use_proxy_tun = true;
+        assert!(dispatcher.dispatch(&state, proxied, SubscriptionRequest::UpdateAll, |e| events.push(e)));
+        let (mut stream, headers) = request(&proxy).await;
+        assert!(headers.starts_with(&format!("GET {url} ")));
+        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        drop(stream);
+        apply_next(&mut dispatcher, &mut state, &mut events).await;
+        apply_next(&mut dispatcher, &mut state, &mut events).await;
+        assert_eq!(state.subscriptions[0]["last_status"], 404);
+        assert_eq!(state.nodes.len(), 1);
+        assert_eq!(state.nodes[0].name, "second");
+    }
+
+    #[tokio::test]
     async fn queued_imports_apply_in_order_and_keep_the_import_status_until_the_last_batch() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

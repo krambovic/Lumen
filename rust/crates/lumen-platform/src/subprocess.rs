@@ -121,20 +121,107 @@ pub fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
 }
 
 /// Start a child with a single output stream, as with Python's stderr=STDOUT.
-pub fn spawn_merged(mut command: Command) -> std::io::Result<(Child, PipeReader)> {
+pub fn spawn_merged(command: Command) -> std::io::Result<(Child, PipeReader)> {
+    merged_with(command, Command::spawn)
+}
+
+/// Only VPN cores belong to this job. Updaters and elevated relaunches must survive exit.
+pub fn spawn_core_merged(command: Command) -> std::io::Result<(Child, PipeReader)> {
+    merged_with(command, |cmd| spawn_owned_core(cmd, true))
+}
+
+fn merged_with(
+    mut command: Command,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<Child>,
+) -> std::io::Result<(Child, PipeReader)> {
     let (reader, writer) = pipe()?;
-    let child = command
-        .stdin(Stdio::null())
-        .stderr(writer.try_clone()?)
-        .stdout(writer)
-        .spawn()?;
+    command.stdin(Stdio::null()).stderr(writer.try_clone()?).stdout(writer);
+    let child = spawn(&mut command)?;
     Ok((child, reader))
+}
+
+/// Start suspended so a core cannot open a cache, create a TUN adapter or
+/// launch descendants until Windows has attached it to the lifetime of Lumen.
+pub fn spawn_owned_core(command: &mut Command, primary: bool) -> std::io::Result<Child> {
+    #[cfg(not(windows))]
+    {
+        let _ = primary;
+        command.spawn()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::os::windows::process::ChildExt;
+        use std::sync::OnceLock;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        use windows::Win32::System::Threading::{CREATE_SUSPENDED, NORMAL_PRIORITY_CLASS, ResumeThread};
+
+        // No name or inheritable handles. Windows closes the sole handle on
+        // process teardown, including a crash or End Task in Task Manager.
+        static JOB: OnceLock<OwnedHandle> = OnceLock::new();
+        if JOB.get().is_none() {
+            let handle = unsafe { CreateJobObjectW(None, None)? };
+            let owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            unsafe {
+                SetInformationJobObject(
+                    handle, JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&limits).cast(), std::mem::size_of_val(&limits) as u32,
+                )?;
+            }
+            // Concurrent first launches may create an extra, empty job.
+            let _ = JOB.set(owned);
+        }
+        let job = HANDLE(JOB.get().unwrap().as_raw_handle());
+        let priority = if primary {
+            crate::runtime_priority::CORE_RUN_PRIORITY_FLAG
+        } else {
+            NORMAL_PRIORITY_CLASS.0
+        };
+        let mut child = command
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED.0 | priority)
+            .spawn()?;
+        let attach = || -> std::io::Result<()> {
+            unsafe {
+                AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()))?;
+                if ResumeThread(HANDLE(child.main_thread_handle().as_raw_handle())) == u32::MAX {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = attach() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other(format!("Windows core job: {error}")));
+        }
+        Ok(child)
+    }
 }
 
 /// Run a configured command and capture stdout and stderr in arrival order.
 pub fn run_merged(command: Command, timeout: f64) -> Result<CompletedProcess, RunError> {
+    capture_merged(command, timeout, spawn_merged)
+}
+
+/// Short-lived config checks share the job but run at normal priority.
+pub fn check_core(command: Command, timeout: f64) -> Result<CompletedProcess, RunError> {
+    capture_merged(command, timeout, |cmd| merged_with(cmd, |cmd| spawn_owned_core(cmd, false)))
+}
+
+fn capture_merged(
+    command: Command,
+    timeout: f64,
+    spawn: impl FnOnce(Command) -> std::io::Result<(Child, PipeReader)>,
+) -> Result<CompletedProcess, RunError> {
     let display = format!("{command:?}");
-    let (mut child, mut output) = spawn_merged(command)?;
+    let (mut child, mut output) = spawn(command)?;
     let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
     let (finished, reader) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -225,6 +312,57 @@ pub fn is_same_path(left: Option<&Path>, right: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn core_dies_when_its_owner_is_terminated() -> std::io::Result<()> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{
+            GetPriorityClass, HIGH_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        const MODE: &str = "LUMEN_TEST_JOB_MODE";
+        const PID: &str = "LUMEN_TEST_JOB_PID_FILE";
+        let mut cmd = hidden_command(std::env::current_exe()?);
+        cmd.args(["--exact", "subprocess::tests::core_dies_when_its_owner_is_terminated"]);
+        match std::env::var(MODE).as_deref() {
+            Ok("core") => {
+                std::thread::sleep(Duration::from_secs(30));
+                return Ok(());
+            }
+            Ok("owner") => {
+                cmd.env(MODE, "core");
+                let (mut core, _output) = spawn_core_merged(cmd)?;
+                assert_eq!(unsafe { GetPriorityClass(HANDLE(core.as_raw_handle())) }, HIGH_PRIORITY_CLASS.0);
+                std::fs::write(std::env::var_os(PID).unwrap(), core.id().to_string())?;
+                core.wait()?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("pid");
+        let mut owner = cmd.env(MODE, "owner").env(PID, &file).spawn()?;
+        let start = Instant::now();
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&file).ok().and_then(|v| v.parse::<u32>().ok()) {
+                break pid;
+            }
+            if owner.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(10) {
+                let _ = owner.kill();
+                let _ = owner.wait();
+                panic!("test owner failed to start its core");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid)? };
+        let _owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        assert_eq!(unsafe { WaitForSingleObject(handle, 0) }, WAIT_TIMEOUT);
+        owner.kill()?;
+        owner.wait()?;
+        assert_eq!(unsafe { WaitForSingleObject(handle, 5000) }, WAIT_OBJECT_0);
+        Ok(())
+    }
 
     #[test]
     fn decode_utf8_and_cp866() {

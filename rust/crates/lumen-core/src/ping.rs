@@ -417,7 +417,7 @@ impl WindowsPingBypass {
 
     fn resolve_real_ip(&self, host: &str) -> String {
         if is_ipv4_address(host) {
-            return host.to_string();
+            return if looks_like_fake_ip(host) { String::new() } else { host.to_string() };
         }
         let key = format!("{}|{}|{}|{}", self.gateway, self.interface_index, host.to_lowercase(), self.dns_servers.join(","));
         {
@@ -586,7 +586,10 @@ impl PingWorker {
             return None;
         }
         let direct = bypass.direct_ip(&node.server);
-        let target = if direct.is_empty() { node.server.clone() } else { direct };
+        if direct.is_empty() {
+            return None;
+        }
+        let target = direct;
         if self.method == "http" || self.method == "real" {
             // These methods require the speed test worker and a full core profile.
             return None;
@@ -716,6 +719,13 @@ mod tests {
         assert_eq!(tcp_ping("", 80, 1.0), None);
         assert_eq!(endpoint_ping("127.0.0.1", 1, "vless", "real", 1.0), None);
         assert_eq!(PingWorker::new(Vec::new(), 1.0, false, "bogus").method(), "tcping");
+    }
+
+    #[test]
+    fn tun_probes_reject_synthetic_addresses() {
+        let bypass = WindowsPingBypass::new(true, None, None);
+        assert!(bypass.resolve_real_ip("198.18.0.7").is_empty());
+        assert_eq!(bypass.resolve_real_ip("192.0.2.7"), "192.0.2.7");
     }
 
     #[test]

@@ -541,8 +541,8 @@ impl ShellApp {
 
     /// `_activate_window`: reveal + the Win32 foreground transfer.
     fn activate_window(&mut self) {
-        #[cfg(windows)]
         if std::mem::take(&mut self.start_in_tray) {
+            #[cfg(windows)]
             win_native::cloak_tray_startup(false);
         }
         self.request_reveal(true);
@@ -656,7 +656,9 @@ impl ShellApp {
     }
 
     fn window_visible(&self, ctx: &egui::Context) -> bool {
-        win_native::main_window_visible(APP_NAME)
+        // DWM cloaking does not clear WS_VISIBLE. Until explicit activation
+        // the tray menu and its first click must treat a cloaked window as hidden.
+        !self.start_in_tray && win_native::main_window_visible(APP_NAME)
             .unwrap_or_else(|| ctx.input(|input| input.viewport().visible().unwrap_or(true)))
     }
 
@@ -689,12 +691,11 @@ impl ShellApp {
             self.bridge.handle_deep_link(&link);
         }
         // A logon autostart stays hidden until the user asks for the window.
-        if self.start_in_tray && self.tray.is_some() {
-            // eframe shows the root window after the first buffer swap.
-            // Override that default in the same frame's viewport output.
-            #[cfg(windows)]
-            win_native::cloak_tray_startup(true);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.start_in_tray &= self.tray.is_some();
+        if self.start_in_tray {
+            if let Some(tray) = &mut self.tray {
+                tray.start_hidden(ctx);
+            }
         } else {
             self.request_reveal(false);
             ctx.request_repaint();
@@ -1111,12 +1112,8 @@ impl ShellApp {
                         theme.text_muted
                     };
                     ui.painter().rect_filled(rect, 0.0, fill);
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        *glyph,
-                        FontId::proportional((10.0 * theme.font_scale) as f32),
-                        text_color,
+                    widgets::centered_symbol(
+                        ui.painter(), rect.center(), glyph, (10.0 * theme.font_scale) as f32, text_color,
                     );
                     if response.clicked() {
                         match index {
@@ -1201,12 +1198,10 @@ impl ShellApp {
                                 130.0,
                             ),
                         );
-                        ui.painter().text(
-                            egui::pos2(bg_rect.left() + 11.0, bg_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            "\u{E700}",
-                            FontId::proportional((16.0 * theme.font_scale) as f32),
-                            theme.text_muted,
+                        widgets::centered_symbol(
+                            ui.painter(),
+                            egui::pos2(bg_rect.left() + 19.0 * theme.font_scale as f32, bg_rect.center().y),
+                            "\u{E700}", 16.0 * theme.font_scale as f32, theme.text_muted,
                         );
                         if burger_response.clicked() {
                             self.navigation.nav_expanded = !self.navigation.nav_expanded;
@@ -1411,7 +1406,12 @@ impl ShellApp {
         );
         let height = glyph.size().y + title.size().y + hint.size().y + 24.0;
         let mut y = rect.center().y - height / 2.0;
-        for (galley, color) in [(glyph, theme.accent), (title, theme.text), (hint, theme.text_muted)] {
+        let icon_height = glyph.size().y;
+        widgets::centered_galley(
+            &painter, egui::pos2(rect.center().x, y + icon_height / 2.0), glyph, theme.accent,
+        );
+        y += icon_height + 12.0;
+        for (galley, color) in [(title, theme.text), (hint, theme.text_muted)] {
             let size = galley.size();
             painter.galley(egui::pos2(rect.center().x - size.x / 2.0, y), galley, color);
             y += size.y + 12.0;
@@ -1455,7 +1455,7 @@ impl ShellApp {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(24.0);
-                        ui.label(egui::RichText::new("\u{EB95}").size(40.0).color(theme.accent));
+                        widgets::symbol(ui, "\u{EB95}", 40.0, theme.accent);
                         ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new(tr(
@@ -1496,20 +1496,9 @@ impl ShellApp {
                             );
                         }
                         ui.add_space(10.0);
-                        let button = egui::Button::new(
-                            egui::RichText::new(format!(
-                                "\u{E785} {}",
-                                tr(
-                                    "\u{0420}\u{0430}\u{0437}\u{0431}\u{043B}\u{043E}\u{043A}\u{0438}\u{0440}\u{043E}\u{0432}\u{0430}\u{0442}\u{044C}",
-                                    &[],
-                                )
-                            ))
-                            .color(theme.accent_text)
-                            .size(theme.font_normal as f32),
-                        )
-                        .fill(theme.accent)
-                        .min_size(Vec2::new(field_width, theme.control_height as f32));
-                        let pressed = ui.add(button).clicked();
+                        let pressed = widgets::FluentButton::new(
+                            widgets::ButtonKind::Accent, "\u{E785}", &tr("Разблокировать", &[]),
+                        ).width(field_width).show(ui, theme).clicked();
                         if pressed || accepted {
                             let password = self.lock_password.clone();
                             if self.bridge.unlock(&password) {
@@ -1627,7 +1616,9 @@ impl eframe::App for ShellApp {
         let _entered = handle.enter();
         // 2. Bridge event pump (Qt signal delivery between the controller and
         //    the cached UI state).
-        self.bridge.pump();
+        if self.bridge.pump() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         self.pump_bridge_events(ctx);
 
         // 3. Single-instance activations + power events.

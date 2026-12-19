@@ -338,6 +338,16 @@ pub struct Node {
     pub source_key: String,
 }
 
+fn is_auto_selector(outbound: &Value) -> bool {
+    let config = &outbound["singbox_config"];
+    let Some(tag) = config["route"]["final"].as_str().filter(|tag| !tag.is_empty()) else {
+        return false;
+    };
+    config["outbounds"].as_array().is_some_and(|items| items.iter().any(|item| {
+        item["tag"] == tag && matches!(item["type"].as_str(), Some("selector" | "urltest" | "url-test"))
+    }))
+}
+
 impl Node {
     pub fn new() -> Self {
         Self {
@@ -416,7 +426,12 @@ impl Node {
         Self {
             id: str_or(data, "id", &Uuid::new_v4().to_string()),
             name: str_field(data, "name"),
-            scheme: str_field(data, "scheme"),
+            // Older imports labelled the selector with its first member's protocol.
+            scheme: if is_auto_selector(&data["outbound"]) {
+                "auto".into()
+            } else {
+                str_field(data, "scheme")
+            },
             server: str_field(data, "server"),
             port: int_field(data, "port", 0),
             link: str_field(data, "link"),
