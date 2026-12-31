@@ -8,6 +8,64 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NodeExportNormalizerTest {
+    @Test fun xrayExtensionsSurviveJsonToLinkAndBack() {
+        val links = listOf(
+            "vless://id@vpn.example:443?security=reality&type=xhttp&path=%2Fa&host=front.example&mode=auto&extra=%7B%22xPaddingBytes%22%3A%2210-20%22%7D&pbk=key&sid=abcd&fp=firefox&spx=%2Ftest&pqv=verify#Reality",
+            "vless://id@vpn.example:443?type=grpc&serviceName=tunnel&authority=cdn.example&security=tls&sni=front.example&ech=example&vcn=peer&encryption=custom#TLS",
+            "trojan://p%2Bss@vpn.example:443?type=kcp&headerType=srtp&mtu=1300&seed=xyz&security=none#KCP",
+            "vless://id@vpn.example:443?type=tcp&headerType=http&path=%2Ftest&host=cdn.example&security=none#TCP",
+            "vless://id@vpn.example:443?type=grpc&serviceName=tunnel&authority=cdn.example&security=tls#Authority",
+            "vless://id@vpn.example:443?type=ws&security=reality&pbk=key&spx=%2Fcustom#Spider",
+            "vless://id@vpn.example:443?type=h2&host=front.example&path=%2Fstream&security=tls#HTTP"
+        )
+        for (link in links) {
+            val original = LinkParser.parseSingle(link)
+            val json = JSONObject(original.outbound).put("tag", original.name).toString()
+            val result = NodeExportNormalizer.export(LinkParser.parseSingle(json))
+            assertTrue(original.name, result.startsWith(original.scheme + "://"))
+            val restored = LinkParser.parseSingle(result)
+            assertEquals(original.name, restored.name)
+            assertEquals(original.outbound, restored.outbound)
+        }
+    }
+
+    @Test fun nativeRealityWithImplicitRuntimeDefaultsIsPortable() {
+        val minimal = """{"type":"vless","server":"vpn.example","server_port":443,"uuid":"id","tls":{"enabled":true,"reality":{"enabled":true,"public_key":"key"}}}"""
+        assertTrue(NodeExportNormalizer.export(LinkParser.parseSingle(minimal)).startsWith("vless://"))
+        val raw = """{"type":"vless","tag":"Test","server":"vpn.example","server_port":443,"uuid":"id","tls":{"enabled":true,"server_name":"front.example","reality":{"enabled":true,"public_key":"key","short_id":"abcd"},"utls":{"enabled":true,"fingerprint":"chrome"}}}"""
+        val link = NodeExportNormalizer.export(LinkParser.parseSingle(raw))
+        assertTrue(link.startsWith("vless://"))
+        assertTrue(link.contains("pbk=key"))
+        assertTrue(link.contains("sid=abcd"))
+        val custom = raw.replace("\"public_key\"", "\"support_x25519mlkem768\":false,\"public_key\"")
+        assertTrue(NodeExportNormalizer.export(LinkParser.parseSingle(custom)).startsWith("{"))
+    }
+
+    @Test fun vmessGrpcAndWsEarlyDataSurviveExport() {
+        checkExport("""{"type":"vmess","tag":"grpc","server":"example.com","server_port":443,"uuid":"id","security":"auto","alter_id":0,"transport":{"type":"grpc","service_name":"my/service"}}""", "vmess://")
+        checkExport("""{"type":"vless","tag":"ws","server":"example.com","server_port":443,"uuid":"id","transport":{"type":"ws","path":"/ws?token=a+b","max_early_data":2048,"early_data_header_name":"Sec-WebSocket-Protocol"}}""", "vless://")
+    }
+
+    @Test fun nativeTransportDefaultsAndHeaderCaseArePortable() {
+        val base = """{"type":"vless","tag":"Test","server":"vpn.example","server_port":443,"uuid":"id","multiplex":{"enabled":false,"protocol":"smux"}}"""
+        fun export(transport: String): String = NodeExportNormalizer.export(LinkParser.parseSingle(
+            JSONObject(base).put("transport", JSONObject(transport)).toString()))
+        val ws = export("""{"type":"ws","path":"/ws","headers":{"host":"front.example"}}""")
+        assertTrue(ws.startsWith("vless://") && ws.contains("host=front.example"))
+        val xhttp = export("""{"type":"xhttp","path":"/stream","mode":"auto"}""")
+        assertTrue(xhttp.startsWith("vless://") && xhttp.contains("type=xhttp"))
+        assertTrue(export("""{"type":"xhttp","path":"/stream","x_padding_bytes":"10-20"}""").startsWith("{"))
+    }
+
+    @Test fun nonPortableXrayFieldsStayInJson() {
+        val raw = """{"protocol":"vless","settings":{"vnext":[{"address":"example.com","port":443,"users":[{"id":"id","encryption":"none"}]}]},"streamSettings":{"network":"xhttp","security":"reality","realitySettings":{"publicKey":"key"},"xhttpSettings":{"path":"/x","downloadSettings":{"address":"other.example"}}}}"""
+        val result = NodeExportNormalizer.export(LinkParser.parseSingle(raw))
+        assertEquals(JSONObject(raw).newMap(), JSONObject(result).newMap())
+        val simple = raw.replace(",\"downloadSettings\":{\"address\":\"other.example\"}", "")
+            .replace(",\"encryption\":\"none\"", "")
+        assertTrue(NodeExportNormalizer.export(LinkParser.parseSingle(simple)).startsWith("vless://"))
+    }
+
     private fun checkExport(raw: String, prefix: String): String {
         val original = LinkParser.parseSingle(raw)
         val exported = NodeExportNormalizer.export(original)

@@ -12,20 +12,50 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+
+internal enum class TileStatus(val active: Boolean, val labelRes: Int) {
+    OFF(false, R.string.tile_disconnected),
+    STARTING(true, R.string.tile_connecting),
+    ON(true, R.string.tile_connected),
+    STOPPING(false, R.string.tile_disconnecting);
+
+    companion object {
+        fun fromService(running: Boolean, starting: Boolean) = when {
+            running -> ON
+            starting -> STARTING
+            else -> OFF
+        }
+    }
+}
 
 class LumenTileService : TileService() {
 
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var listeningJob: Job? = null
+    private var feedbackJob: Job? = null
+
+    private fun serviceStatus() = TileStatus.fromService(
+        LumenVpnService.isRunning.value, LumenVpnService.isStarting.value
+    )
 
     override fun onStartListening() {
         super.onStartListening()
-        updateTileState()
         listeningJob?.cancel()
+        val initial = serviceStatus()
+        if (feedbackJob?.isActive != true) updateTileState(initial)
         listeningJob = serviceScope.launch {
-            LumenVpnService.isRunning.collect { isRunning ->
-                updateTileState(isRunning)
+            var previous = initial
+            combine(LumenVpnService.isRunning, LumenVpnService.isStarting) { running, starting ->
+                TileStatus.fromService(running, starting)
+            }.collect { state ->
+                // Some shells dispatch the tap before the first flow emission.
+                if (state == previous) return@collect
+                previous = state
+                feedbackJob?.cancel()
+                updateTileState(state)
             }
         }
     }
@@ -34,6 +64,7 @@ class LumenTileService : TileService() {
         super.onStopListening()
         listeningJob?.cancel()
         listeningJob = null
+        feedbackJob?.cancel()
     }
 
     override fun onDestroy() {
@@ -43,74 +74,83 @@ class LumenTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val isRunning = LumenVpnService.isRunning.value || LumenVpnService.isStarting.value
-        if (isRunning) {
-            if (startVpnService(VpnStartIntentFactory.buildStopIntent(this))) {
-                updateTileState(false)
+        if (feedbackJob?.isActive == true) return
+        if (serviceStatus().active) {
+            // STOP targets an existing service. It never calls startForeground().
+            if (runCatching { startService(VpnStartIntentFactory.buildStopIntent(this)) }.getOrNull() != null) {
+                showPending(TileStatus.STOPPING)
+            } else {
+                openApp()
             }
             return
         }
         // VPN consent and a generated config only exist in the app; starting
         // without either leaves the tile ACTIVE while the service fails silently.
-        val params = VpnStartIntentFactory.startParamsFromPrefs(this)
-        // hasUsableConfig stats the stored file; onClick runs on the main thread and
-        // params never carries the config itself. See VpnConfigStore.
-        if (!VpnStartIntentFactory.hasUsableConfig(this) ||
-            (!params.proxyOnly && VpnService.prepare(this) != null)
-        ) {
-            openApp()
-            return
-        }
-        if (startVpnService(VpnStartIntentFactory.buildStartIntent(this, params))) {
-            updateTileState(true)
+        val started = runCatching {
+            if (!VpnStartIntentFactory.hasUsableConfig(this)) return@runCatching false
+            val params = VpnStartIntentFactory.startParamsFromPrefs(this)
+            if (!params.proxyOnly && VpnService.prepare(this) != null) return@runCatching false
+            startForegroundService(VpnStartIntentFactory.buildStartIntent(this, params)) != null
+        }.getOrDefault(false)
+        if (started) {
+            showPending(TileStatus.STARTING)
         } else {
             openApp()
         }
     }
-
-    private fun startVpnService(intent: Intent): Boolean = runCatching {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
-    }.isSuccess
 
     private fun openApp() {
-        val launch = packageManager.getLaunchIntentForPackage(packageName)
-            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pending = PendingIntent.getActivity(
-                this,
-                0,
-                launch,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            runCatching { startActivityAndCollapse(pending) }
-        } else {
-            @Suppress("DEPRECATION")
-            runCatching { startActivityAndCollapse(launch) }
+        try {
+            val launch = packageManager.getLaunchIntentForPackage(packageName)
+                ?: Intent(ACTION_QS_TILE_PREFERENCES).setPackage(packageName)
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pending = PendingIntent.getActivity(
+                    this,
+                    0,
+                    launch,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                startActivityAndCollapse(pending)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(launch)
+            }
+        } catch (error: RuntimeException) {
+            android.util.Log.w("LumenTile", "Could not open Lumen from Quick Settings", error)
         }
     }
 
-    private fun updateTileState(overrideRunningState: Boolean? = null) {
-        val tile = qsTile ?: return
-        val isRunning = overrideRunningState
-            ?: (LumenVpnService.isRunning.value || LumenVpnService.isStarting.value)
+    // A service request can be rejected before either StateFlow changes.
+    private fun showPending(status: TileStatus) {
+        feedbackJob?.cancel()
+        updateTileState(status)
+        feedbackJob = serviceScope.launch {
+            delay(2_000)
+            updateTileState(serviceStatus())
+        }
+    }
 
-        tile.state = if (isRunning) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = getString(R.string.lumen_service_name)
+    private fun updateTileState(status: TileStatus) {
+        // A disappearing SystemUI binding can race the last service callback.
+        val tile = runCatching { qsTile }.getOrNull() ?: return
+        val description = getString(status.labelRes)
+        tile.state = if (status.active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        val name = getString(R.string.lumen_service_name)
+        tile.label = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) name else "$name · $description"
         tile.icon = Icon.createWithResource(this, R.drawable.ic_qs_lumen)
-        tile.contentDescription = tile.label
+        tile.contentDescription = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            name
+        } else {
+            "$name, $description"
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // Explicitly clear a subtitle cached by SystemUI or an OEM shell.
-            tile.subtitle = null
+            tile.subtitle = description
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            tile.stateDescription = null
+            tile.stateDescription = description
         }
-        tile.updateTile()
+        runCatching { tile.updateTile() }
         // Must be explicit, otherwise Android 8+ drops it before it reaches the
         // manifest declared widget receivers.
         runCatching {

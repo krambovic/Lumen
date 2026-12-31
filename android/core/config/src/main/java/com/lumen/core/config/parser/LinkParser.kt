@@ -680,6 +680,8 @@ object LinkParser {
         params["security"] = json.optString("tls", "none")
         params["host"] = json.optString("host")
         params["path"] = json.optString("path")
+        params["servicename"] = json.optString("serviceName").ifBlank { json.optString("path") }
+        params["authority"] = json.optString("authority")
         params["sni"] = json.optString("sni")
         params["alpn"] = json.optString("alpn")
         params["fp"] = json.optString("fp")
